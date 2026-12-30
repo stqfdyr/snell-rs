@@ -183,3 +183,34 @@ fn parses_requests() {
     assert_eq!(Datagram::parse(&[1, 0, 6, 1]), None);
     assert_eq!(Datagram::parse(&[]), None);
 }
+
+/// 随便什么输入都不会让解析崩溃
+#[test]
+fn arbitrary_input_never_panics() {
+    let mut state = 1u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let profile = Arc::new(Profile::new(b"0123456789abcdef"));
+    for round in 0..200_000 {
+        let len = random() as usize % 64;
+        let mut input: Vec<u8> = (0..len).map(|_| random() as u8).collect();
+        // 开头多半合法，才走得到后面的分支
+        for (byte, valid) in input.iter_mut().zip([1, [0, 1, 5, 6][round % 4], 0, 4]) {
+            if !random().is_multiple_of(4) {
+                *byte = valid;
+            }
+        }
+        let _ = Request::parse(&input);
+        let _ = Datagram::parse(&input);
+    }
+    for _ in 0..200 {
+        let len = random() as usize % 2000;
+        let mut input: Vec<u8> = (0..len).map(|_| random() as u8).collect();
+        let event = Decoder::new(profile.clone()).decode(&mut input);
+        assert!(!matches!(event, Ok((_, Some(_)))));
+    }
+}

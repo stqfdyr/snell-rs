@@ -97,10 +97,16 @@ impl<'a> Inbound<'a> {
 
     /// 把大缓冲还给池
     pub fn park(&mut self) {
+        if self.data.is_unallocated() {
+            return;
+        }
         let data = std::mem::take(&mut self.data);
-        let rest = data.get(self.at..).unwrap_or_default();
-        if !rest.is_empty() {
-            self.parked = rest.to_vec();
+        let rest = &data[self.at..];
+        if rest.is_empty() {
+            // 对端停在记录边界上，多半要空闲了，不占内存
+            self.parked = Vec::new();
+        } else {
+            self.parked.extend_from_slice(rest);
         }
         self.at = 0;
     }
@@ -111,7 +117,8 @@ impl<'a> Inbound<'a> {
             self.data
                 .grow(self.parked.len())
                 .copy_from_slice(&self.parked);
-            self.parked = Vec::new();
+            // 数据不断时每次都会走到这里，所以留着内存下次用
+            self.parked.clear();
         }
     }
 }

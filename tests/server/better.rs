@@ -160,3 +160,25 @@ async fn refuses_bad_config_with_reason() {
     let short = run("[snell-server]\nlisten = 127.0.0.1:1\npsk = short-key");
     assert!(short.contains("psk") && !short.contains("short-key"));
 }
+
+/// 过大的 UDP 包只丢掉它自己
+///
+/// 加上来源地址会超过长度字段的上限，硬写进去后面的数据就全部错位
+#[tokio::test]
+async fn oversized_udp_packet_does_not_break_the_session() {
+    let server = ours("allow-private = true").await;
+    let (mut client, origin, port) = open_udp(&server).await;
+    send_datagram(&mut client, &datagram(port, b"open")).await;
+    let (_, from) = receive(&origin).await.expect("the target received nothing");
+    let stranger = UdpSocket::bind("[::1]:0").await.unwrap();
+    for payload in [&[7; 65527][..], b"small"] {
+        stranger
+            .send_to(payload, ("::1", from.port()))
+            .await
+            .unwrap();
+    }
+    let Got::Data(data) = client.next().await else {
+        panic!("not forwarded")
+    };
+    assert_eq!(data[19..], *b"small");
+}

@@ -21,7 +21,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-/// 两个方向都没有包超过这么久就结束会话
+/// 两个方向都没有包超过这么久就结束会话（RFC 4787 对 NAT 的建议值）
 const IDLE: Duration = Duration::from_secs(300);
 /// 每个会话同时解析的域名包，多出来的丢掉
 const MAX_RESOLVING: usize = 64;
@@ -148,12 +148,15 @@ async fn to_client(
         while out.len() < FLUSH {
             let space = packet.spare(MAX_DATAGRAM);
             match socket.try_recv_from(space) {
-                Ok((len, source)) => client.encoder().datagram(
-                    &datagram_source(source),
-                    &space[..len],
-                    now,
-                    &mut out,
-                ),
+                Ok((len, source)) => {
+                    let source = datagram_source(source);
+                    // 长度字段只有 16 位，IPv6 的包加上来源地址可能超出
+                    if source.len() + len <= MAX_DATAGRAM {
+                        client
+                            .encoder()
+                            .datagram(&source, &space[..len], now, &mut out);
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }

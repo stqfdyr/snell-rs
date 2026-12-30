@@ -14,6 +14,7 @@ use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use std::{
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::fd::AsFd,
     time::Duration,
 };
 use tokio::{
@@ -153,6 +154,9 @@ fn alternate(found: Vec<IpAddr>, families: Families) -> impl Iterator<Item = IpA
 
 /// 依次开始尝试，用最先连上的
 async fn race(addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    if let [only] = addresses[..] {
+        return connect(only).await;
+    }
     let mut waiting = addresses.into_iter();
     let mut running = JoinSet::new();
     let mut failure: Option<io::Error> = None;
@@ -183,14 +187,15 @@ async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
 }
 
 /// 客户端与目标两侧的连接都这样设置。对端悄悄消失时，靠保活发现
-pub fn tune(stream: &TcpStream) -> io::Result<()> {
+pub fn tune<S: AsFd>(stream: &S) -> io::Result<()> {
     let minute = Duration::from_secs(60);
-    stream.set_nodelay(true)?;
+    let socket = SockRef::from(stream);
+    socket.set_tcp_nodelay(true)?;
     let keepalive = TcpKeepalive::new()
         .with_time(minute * 2)
         .with_interval(minute)
         .with_retries(3);
-    SockRef::from(stream).set_tcp_keepalive(&keepalive)
+    socket.set_tcp_keepalive(&keepalive)
 }
 
 /// 不属于公网的地址
@@ -237,4 +242,69 @@ fn is_this_machine(ip: IpAddr) -> bool {
         socket.local_addr()
     };
     ask().is_ok_and(|local| local.as_socket().is_some_and(|local| local.ip() == ip))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn recognises_private_addresses_in_every_disguise() {
+        for text in [
+            "0.0.0.0",
+            "10.1.2.3",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.31.0.1",
+            "192.168.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::",
+        ] {
+            assert!(is_private(ip(text)), "{text}");
+        }
+        for text in [
+            "1.1.1.1",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "2002:808:808::",
+        ] {
+            assert!(!is_private(ip(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn recognises_this_machine() {
+        assert!(is_this_machine(ip("127.0.0.1")));
+        assert!(!is_this_machine(ip("192.0.2.1")));
+    }
+
+    #[test]
+    fn alternates_families() {
+        let found = || ["1.0.0.1", "1.0.0.2", "1.0.0.3", "2::1"].map(ip).to_vec();
+        let order = |families| alternate(found(), families).collect::<Vec<_>>();
+        assert_eq!(
+            order(Families::PreferIpv6),
+            ["2::1", "1.0.0.1", "1.0.0.2", "1.0.0.3"].map(ip)
+        );
+        assert_eq!(
+            order(Families::PreferIpv4),
+            ["1.0.0.1", "2::1", "1.0.0.2", "1.0.0.3"].map(ip)
+        );
+    }
 }

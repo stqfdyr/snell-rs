@@ -28,8 +28,9 @@ use tokio::{
     time::sleep,
 };
 
-/// 一方已经结束、另一方又这么久没有动静，就不再等
-const HALF_CLOSED_IDLE: Duration = Duration::from_secs(300);
+/// 一方已经结束、另一方又这么久没有动静，就不再等。断早了会弄坏处理得慢的请求，
+/// 断晚了只是多占几 KB，所以宁可长
+const HALF_CLOSED_IDLE: Duration = Duration::from_secs(3600);
 /// 一次最多合并发送这么多条记录
 const BATCH: usize = 24;
 

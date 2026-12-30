@@ -155,3 +155,68 @@ impl Drop for Place<'_> {
             .remove(&self.id);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn salt(n: usize) -> [u8; SALT_LEN] {
+        let mut salt = [0; SALT_LEN];
+        salt[..8].copy_from_slice(&n.to_le_bytes());
+        salt
+    }
+
+    /// 重启、换代、上次写到一半，都不丢已经记下的盐
+    #[test]
+    fn remembers_salts_across_restarts_and_generations() {
+        let directory = std::env::temp_dir().join(format!("snell-rs-salts-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let open = || Salts::stored_in(&directory).unwrap();
+
+        let mut salts = open();
+        assert!(salts.insert(&salt(0)));
+        assert!(!salts.insert(&salt(0)));
+        drop(salts);
+        let mut torn = OpenOptions::new()
+            .append(true)
+            .open(directory.join("salts"))
+            .unwrap();
+        torn.write_all(&[1, 2, 3]).unwrap();
+
+        let mut salts = open();
+        assert!(!salts.insert(&salt(0)));
+        for n in 1..GENERATION + 10 {
+            assert!(salts.insert(&salt(n)));
+        }
+        drop(salts);
+        let mut salts = open();
+        for n in [0, 1, GENERATION - 1, GENERATION, GENERATION + 9] {
+            assert!(!salts.insert(&salt(n)), "{n}");
+        }
+        for n in GENERATION + 10..GENERATION * 2 {
+            assert!(salts.insert(&salt(n)));
+        }
+        // 只留两代，更早的忘掉，占用因此有上限
+        assert!(salts.insert(&salt(0)));
+        assert!(!salts.insert(&salt(GENERATION)));
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn evicts_the_oldest_waiting_connection() {
+        let waiting = Waiting::new(2);
+        let (mut first, second) = (waiting.enter(), waiting.enter());
+        drop(second);
+        let mut third = waiting.enter();
+        let pending = |place: &mut Place<'_>| {
+            place
+                .evicted
+                .try_recv()
+                .is_err_and(|e| e == oneshot::error::TryRecvError::Empty)
+        };
+        assert!(pending(&mut first));
+        let mut fourth = waiting.enter();
+        first.evicted().await;
+        assert!(pending(&mut third) && pending(&mut fourth));
+    }
+}

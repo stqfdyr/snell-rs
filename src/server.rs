@@ -26,8 +26,8 @@ use tokio::{
 /// 认证的时限，单位毫秒，每条连接随机取一个。认证失败也等到这时才断，
 /// 从外面就分不出服务端是在等数据还是已经认定你没有密钥
 const HANDSHAKE_MILLIS: (u64, u64) = (10_000, 30_000);
-/// 同时等待认证的连接数上限
-const MAX_WAITING: usize = 4096;
+/// 同时等待认证的连接数上限。描述符不多时只许占四分之一，剩下的留给真客户端
+const MAX_WAITING: u64 = 4096;
 /// 复用连接等下一个请求的时限。要比客户端留着连接的时间（约 180 秒）长，
 /// 否则客户端可能正好用上一条刚被我们关掉的连接
 const REUSE_IDLE: Duration = Duration::from_secs(300);
@@ -56,10 +56,9 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         profile: Arc::new(Profile::new(&config.psk)),
         dialer: Arc::new(Dialer::new(&config)?),
         salts: Mutex::new(salts),
-        waiting: Waiting::new(MAX_WAITING),
+        waiting: Waiting::new((raise_file_limit() / 4).min(MAX_WAITING) as usize),
         verbose,
     });
-    raise_file_limit();
     let mut listeners = Vec::new();
     for &address in &config.listen {
         // [::] 平时也收 IPv4；同一端口另外写了 IPv4 地址时就只收 IPv6，否则两者冲突
@@ -78,11 +77,12 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
     std::future::pending().await
 }
 
-/// 每条连接要占两个描述符，默认的软上限 1024 不够用
-fn raise_file_limit() {
+/// 每条连接要占两个描述符，默认的软上限 1024 不够用。返回提高后的上限
+fn raise_file_limit() -> u64 {
     let mut limit = getrlimit(Resource::Nofile);
     limit.current = limit.maximum;
     let _ = setrlimit(Resource::Nofile, limit);
+    getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX)
 }
 
 fn listen(address: SocketAddr, only_v6: bool) -> io::Result<TcpListener> {
@@ -95,6 +95,8 @@ fn listen(address: SocketAddr, only_v6: bool) -> io::Result<TcpListener> {
         socket.set_only_v6(only_v6)?;
     }
     socket.set_reuse_address(true)?;
+    // 收进来的连接继承这些设置，不必每条再设一遍
+    tune(&socket)?;
     socket.bind(&address.into())?;
     socket.listen(1024)?;
     TcpListener::from_std(socket.into())
@@ -123,7 +125,6 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
 }
 
 async fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
-    tune(&stream)?;
     let (reader, writer) = stream.split();
     let mut inbound = Inbound::new(reader, Decoder::new(shared.profile.clone()));
     let mut outbound = Outbound::new(writer, shared.profile.clone());

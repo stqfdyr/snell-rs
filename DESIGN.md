@@ -1,0 +1,80 @@
+# Design
+
+A Snell v6 server for Linux: `default` mode, TCP with connection reuse, UDP
+over TCP. One process, one thread, one key.
+
+## What it promises
+
+Code exists to keep one of these promises or because the user asked for it.
+
+1. Data arrives intact, and a transfer that broke does not look complete.
+2. Someone without the key cannot stall, fill up or stop the service, and
+   learns nothing from probing it.
+3. Clients that work with the official server work here, with the same
+   configuration file.
+4. CPU, latency and memory are no worse than the official server's.
+
+Not planned: routing rules, hot reload, a control interface, statistics,
+multiple users, older protocol versions, other v6 modes.
+
+## Layout
+
+| Module | Job |
+|---|---|
+| `proto` | The wire format. Bytes in, bytes out: no sockets, clock or randomness |
+| `buffer` | Large buffers shared by connections, borrowed only while data moves |
+| `config` | Reads `snell.conf` |
+| `handshake` | Replay records, and the list of unauthenticated connections |
+| `inbound` | Records coming from the client |
+| `relay` | Moves data between the client and the target |
+| `dial` | Resolves names, refuses private addresses, connects |
+| `udp` | UDP sessions |
+| `server` | Listens, authenticates, dispatches requests |
+
+`unsafe` is forbidden. Panics unwind, so a bug in one connection ends that
+connection only.
+
+## Behaviour that differs from the official server
+
+Measured against the official 6.0.0. The wire format is identical; only what
+the server decides on its own differs. `tests/server/same.rs` is what both
+must do, `tests/server/better.rs` covers this table.
+
+| Situation | Official | Here |
+|---|---|---|
+| Replay after a restart | Accepted, contacts the target again | Refused: used salts are stored on disk |
+| Bytes from someone without the key | Closed as soon as the first record header is complete, which reveals its length | No answer; closed after a random 10 to 30 s, whatever was sent |
+| No handshake | Closed after exactly 10 s | As above |
+| Upload tampered with on the way | The target sees a normal end | The target sees a reset |
+| Target resets, command 1 | Looks like a normal end | Ends in the middle of a record |
+| IPv6 address of a name refuses | Fails | Tries IPv4, and the other way round |
+| Target does not answer | Fails after 135 s | Fails after 10 s |
+| Targets on this machine or a private network | Allowed | Refused unless `allow-private = true`; includes this machine's public addresses, since reaching them from inside bypasses the firewall |
+| Reused connection waiting for a request | Closed after 180 s | 300 s, longer than clients keep it, so they never pick one that is closing |
+| One side finished, the other silent | Kept for over 20 min | Closed after an hour |
+| UDP session without packets | Kept for over 20 min | Closed after 5 min |
+
+A tunnel that is open on both sides is never closed for being idle. TCP
+keepalive notices a dead peer after about 5 minutes.
+
+## Known limits
+
+- The protocol has no timestamp and no forward secrecy, and the key derivation
+  runs before the client is authenticated. Only a protocol change could fix
+  these.
+- Replay records keep the last 262,144 to 524,288 connections. Older traffic
+  can be replayed.
+- A client that disappears without an end marker looks like a normal end to the
+  target. With command 1 clients do this routinely, so the two cannot be told
+  apart.
+- `/etc/resolv.conf` is read at startup only.
+- `egress-interface` and the `unshaped` and `unsafe-raw` modes are refused.
+
+## Changing it
+
+Reasons to change the code: a promise is broken, the user hits a problem, the
+user wants a feature, or a dependency or the toolchain has a security problem.
+
+Before a change is done, `tests/run.sh <official snell-server>` passes. For
+changes on the data path, compare CPU cycles per byte with the benchmark in
+`/opt/snell/lab`.

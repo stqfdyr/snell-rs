@@ -104,3 +104,57 @@ fn list<T: std::str::FromStr>(value: &str) -> Option<Vec<T>> {
         .map(|item| item.trim().parse().ok())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(options: &str) -> Result<Config, String> {
+        Config::parse(&format!(
+            "[snell-server]\nlisten = 0.0.0.0:1\npsk = 0123456789ab\n{options}"
+        ))
+    }
+
+    #[test]
+    fn reads_every_option() {
+        let config = Config::parse(
+            "# comment\n[snell-server]\nlisten=0.0.0.0:7000, [::]:7000\npsk = a=b 0123456789\n\
+             mode = default\ndns = 1.1.1.1, 2606:4700::1111\n\
+             dns-ip-preference = prefer-ipv4\nallow-private = true\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.listen.len(), 2);
+        assert_eq!(config.psk, b"a=b 0123456789");
+        assert_eq!(config.dns.len(), 2);
+        assert_eq!(config.families, Families::PreferIpv4);
+        assert!(config.allow_private);
+    }
+
+    #[test]
+    fn defaults_are_safe_and_match_the_official_server() {
+        let config = parse("").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.families, Families::PreferIpv6);
+        assert!(!config.allow_private);
+        let config = parse("ipv6 = false").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.families, Families::OnlyIpv4);
+    }
+
+    #[test]
+    fn rejects_what_it_cannot_honour() {
+        for options in [
+            "mode = unshaped",
+            "obfs = http",
+            "egress-interface = eth0",
+            "ipv6 = maybe",
+            "dns = resolver.example",
+            "psk = short",
+            "listen = 7000",
+            "[other]",
+            "nonsense",
+        ] {
+            assert!(parse(options).is_err(), "{options}");
+        }
+        assert!(Config::parse("listen = 0.0.0.0:1").is_err());
+        assert!(Config::parse("[snell-server]\npsk = 0123456789ab").is_err());
+    }
+}
