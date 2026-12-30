@@ -253,7 +253,8 @@ async fn slow_client_receives_the_whole_tail() {
     let mut client = Client::over(stream, &server.profile);
     let mut target = origin.open(&mut client, 1).await;
     target.write_all(&vec![5; LEN]).await.unwrap();
-    drop(target);
+    // 只关发送方向。整个关掉的话，它的内核一收到上传就重置连接，没发完的数据在目标那里就丢了
+    target.shutdown().await.unwrap();
     let mut received = 0;
     while received < LEN + 1 {
         let Got::Data(data) = client.next().await else {
