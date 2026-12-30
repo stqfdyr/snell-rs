@@ -98,7 +98,8 @@ fn listen(address: SocketAddr, only_v6: bool) -> io::Result<TcpListener> {
     // 收进来的连接继承这些设置，不必每条再设一遍
     tune(&socket)?;
     socket.bind(&address.into())?;
-    socket.listen(1024)?;
+    // 队列满了内核会丢掉请求，对方一秒后才重试；4096 是内核默认允许的上限
+    socket.listen(4096)?;
     TcpListener::from_std(socket.into())
 }
 

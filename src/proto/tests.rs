@@ -69,7 +69,7 @@ fn wire_format_is_unchanged() {
     for number in 0..64 {
         hash.update(encode(&profile(number), copying));
     }
-    assert_eq!(format!("{:x}", hash.finalize()), "8eaa7502878bfc41");
+    assert_eq!(hash.finalize()[..], 0x8eaa_7502_878b_fc41_u64.to_be_bytes());
 }
 
 /// 直接收到最终位置与先收再拷贝结果相同

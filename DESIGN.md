@@ -57,6 +57,23 @@ must do, `tests/server/better.rs` covers this table.
 A tunnel that is open on both sides is never closed for being idle. TCP
 keepalive notices a dead peer after about 5 minutes.
 
+## Decisions worth remembering
+
+Numbers are from the lab machine, one core, without VAES.
+
+- **No rate limit on handshakes.** A connection without the key costs about
+  40 µs of CPU, against 50 µs on the official server. A limit would also hit real clients, because nothing tells them apart
+  before the key derivation has run.
+- **At most 4096 unauthenticated connections**, or a quarter of the file
+  descriptors. Beyond that the oldest is dropped: a real client authenticates
+  within one round trip, so the oldest are the silent ones.
+- **Static musl binary.** As fast as the glibc one, smaller peak memory, and it
+  runs on Alpine too.
+- **One thread.** One core carries several Gbit/s, far more than the links this
+  is meant for.
+- **Buffers are borrowed only while data moves.** An idle connection costs about
+  5 KB, against 12 KB for the official server.
+
 ## Known limits
 
 - The protocol has no timestamp and no forward secrecy, and the key derivation

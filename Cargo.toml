@@ -7,6 +7,7 @@ description = "Snell v6 server"
 publish = false
 
 [dependencies]
+# 0.6 与 0.11 实测建立连接的用户态开销多 5%，对这里没有好处，所以留在上一版
 argon2 = { version = "0.5", default-features = false }
 blake2 = { version = "0.10", default-features = false }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "system-config"] }
