@@ -90,6 +90,10 @@ Numbers are from the lab machine, one core, without VAES.
   holds for floods from people without the key, over TCP and UDP.
 - **Names are looked up as they are.** Real sites use names that are not valid
   host names, such as `a_b.example.com`.
+- **Routes are asked for over netlink by hand, about 50 lines.** The shorter
+  way, connecting a UDP socket and seeing whether it gets the target's own
+  address, misses second IPv4 addresses and IPv6 prefixes routed here. The
+  netlink crates add 5 to 14 crates for this single question.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.
 
@@ -110,6 +114,18 @@ Numbers are from the lab machine, one core, without VAES.
   close.
 - `/etc/resolv.conf` is read at startup only.
 - `egress-interface` and the `unshaped` and `unsafe-raw` modes are refused.
+
+## Dependencies to watch
+
+Checked on 2026-12-31: `cargo audit` reports nothing. Run it again before every
+release. A newer version alone is no reason to change any of these.
+
+| Crate | Concern | Why it stays | Replace when |
+|---|---|---|---|
+| `ring` | No release since 0.17.14, March 2025 | `aws-lc-rs`, the active alternative, was faster without a speed limit but used more CPU at 450 Mbit/s down (0.70 of the official server against 0.59), and made the binary almost three times as large. Measured on the prototype, with VAES | It has a security problem that is not fixed. Four files use it |
+| `argon2` 0.5, `blake2` 0.10 | One major version behind 0.6 and 0.11, released August 2026 | The new versions cost 5 % more user CPU per new connection and bring nothing needed here | The old versions no longer get security fixes |
+| `hickory-resolver` | Accounts for 86 of the 103 crates in the binary | The system resolver has no cache and cannot use the servers from `dns`; writing our own is what went wrong in an earlier project | A bug here affects users and is not fixed upstream |
+| `once_cell` | Not used by our code | `hickory` 0.26.4 does not link without it (hickory-dns issue 4312) | Remove it with the first 0.26 release after 0.26.4: the fix, pull request 4315, was merged on 2026-12-14 |
 
 ## Changing it
 

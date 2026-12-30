@@ -353,39 +353,30 @@ struct Routes(Socket);
 
 impl Routes {
     fn open() -> io::Result<Self> {
-        const AF_NETLINK: i32 = 16;
-        const NETLINK_ROUTE: i32 = 0;
         Socket::new(
-            Domain::from(AF_NETLINK),
+            Domain::from(libc::AF_NETLINK),
             Type::RAW.nonblocking(),
-            Some(Protocol::from(NETLINK_ROUTE)),
+            Some(Protocol::from(libc::NETLINK_ROUTE)),
         )
         .map(Self)
     }
 
     /// 发往 `ip` 的包会不会离开本机。格式见 rtnetlink(7)
     fn leads_out(&self, ip: IpAddr) -> io::Result<bool> {
-        const RTM_NEWROUTE: u16 = 24;
-        const RTM_GETROUTE: u16 = 26;
-        const NLM_F_REQUEST: u16 = 1;
-        const RTA_DST: u16 = 1;
-        const RTN_UNICAST: u8 = 1;
-        const UNREACHABLE: [i32; 2] = [-101, -113];
-
         let (family, address) = match ip {
-            IpAddr::V4(ip) => (2, ip.octets().to_vec()),
-            IpAddr::V6(ip) => (10, ip.octets().to_vec()),
+            IpAddr::V4(ip) => (libc::AF_INET, ip.octets().to_vec()),
+            IpAddr::V6(ip) => (libc::AF_INET6, ip.octets().to_vec()),
         };
         let attribute = 4 + address.len();
         let mut request = Vec::new();
         request.extend((28 + attribute as u32).to_ne_bytes());
-        request.extend(RTM_GETROUTE.to_ne_bytes());
-        request.extend(NLM_F_REQUEST.to_ne_bytes());
+        request.extend(libc::RTM_GETROUTE.to_ne_bytes());
+        request.extend((libc::NLM_F_REQUEST as u16).to_ne_bytes());
         request.extend([0; 8]);
-        request.extend([family, address.len() as u8 * 8]);
+        request.extend([family as u8, address.len() as u8 * 8]);
         request.extend([0; 10]);
         request.extend((attribute as u16).to_ne_bytes());
-        request.extend(RTA_DST.to_ne_bytes());
+        request.extend(libc::RTA_DST.to_ne_bytes());
         request.extend(address);
         self.0.send(&request)?;
 
@@ -395,12 +386,13 @@ impl Routes {
         if len < 24 {
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        if u16::from_ne_bytes([answer[4], answer[5]]) == RTM_NEWROUTE {
-            return Ok(answer[23] == RTN_UNICAST);
+        if u16::from_ne_bytes([answer[4], answer[5]]) == libc::RTM_NEWROUTE {
+            return Ok(answer[23] == libc::RTN_UNICAST);
         }
         // 去不了的地址放过去，让连接时报出真正的原因
         let [a, b, c, d] = [16, 17, 18, 19].map(|i| answer[i]);
-        Ok(UNREACHABLE.contains(&i32::from_ne_bytes([a, b, c, d])))
+        let error = -i32::from_ne_bytes([a, b, c, d]);
+        Ok([libc::ENETUNREACH, libc::EHOSTUNREACH].contains(&error))
     }
 }
 
