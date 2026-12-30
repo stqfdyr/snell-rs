@@ -29,8 +29,9 @@ use tokio::{
 };
 
 /// 一方已经结束、另一方又这么久没有动静，就不再等。断早了会弄坏处理得慢的请求，
-/// 断晚了只是多占几 KB，所以宁可长
-const HALF_CLOSED_IDLE: Duration = Duration::from_secs(3600);
+/// 断晚了只是多占几 KB，所以宁可长：连续 12 次、每次 5 分钟都没有动静
+const QUIET_CHECK: Duration = Duration::from_secs(300);
+const QUIET_CHECKS: u32 = 12;
 /// 一次最多合并发送这么多条记录
 const BATCH: usize = 24;
 
@@ -130,20 +131,24 @@ pub async fn relay(
         } => result.map(|_| ()),
         error = progress.stalled() => Err(error.into()),
     };
-    if let Err(Stop::Failed(e)) = &result
-        && e.kind() == ErrorKind::InvalidData
-    {
-        // 客户端的数据被改过：让目标看到连接被重置，不能当成正常结束
-        target.set_zero_linger()?;
+    if matches!(result, Err(Stop::Failed(_))) && !progress.uploaded.load(Relaxed) {
+        // 上传没有完整结束：让目标看到连接被重置，不能当成正常结束
+        let _ = target.set_zero_linger();
     }
     result
 }
 
-/// 用来判断连接是否还活着
+/// 两个方向共用的状态
 #[derive(Default)]
 struct Progress {
     moves: AtomicU64,
+    /// 已有一个方向结束
     half_closed: AtomicBool,
+    /// 客户端发来的数据已完整结束
+    uploaded: AtomicBool,
+    /// 写目标时得知连接已被重置。内核只报告一次，之后读到的是 0，
+    /// 看起来像正常结束，所以要记下来
+    target_reset: AtomicBool,
 }
 
 impl Progress {
@@ -151,14 +156,31 @@ impl Progress {
         self.moves.store(self.moves.load(Relaxed) + 1, Relaxed);
     }
 
-    async fn stalled(&self) -> io::Error {
-        loop {
-            let before = self.moves.load(Relaxed);
-            sleep(HALF_CLOSED_IDLE).await;
-            if self.half_closed.load(Relaxed) && self.moves.load(Relaxed) == before {
-                return io::Error::new(ErrorKind::TimedOut, "half-closed connection went idle");
-            }
+    fn half_close(&self) {
+        self.moved();
+        self.half_closed.store(true, Relaxed);
+    }
+
+    /// 记下写目标的结果，返回是否成功
+    fn wrote(&self, result: &io::Result<()>) -> bool {
+        if let Err(e) = result
+            && e.kind() == ErrorKind::ConnectionReset
+        {
+            self.target_reset.store(true, Relaxed);
         }
+        result.is_ok()
+    }
+
+    async fn stalled(&self) -> io::Error {
+        let (mut before, mut quiet) = (0, 0);
+        while quiet < QUIET_CHECKS {
+            sleep(QUIET_CHECK).await;
+            let moves = self.moves.load(Relaxed);
+            let is_quiet = self.half_closed.load(Relaxed) && moves == before;
+            quiet = if is_quiet { quiet + 1 } else { 0 };
+            before = moves;
+        }
+        io::Error::new(ErrorKind::TimedOut, "half-closed connection went idle")
     }
 }
 
@@ -169,7 +191,7 @@ async fn upload(
     progress: &Progress,
 ) -> Result<(), Stop> {
     // 目标不再收数据时，它发来的内容可能还没转完，所以不算出错，只是把后面的丢掉
-    let mut open = target.write_all(&early).await.is_ok();
+    let mut open = progress.wrote(&target.write_all(&early).await);
     drop(early);
     loop {
         let mut batch = Batch::default();
@@ -187,11 +209,18 @@ async fn upload(
                 None => break Some(false),
             }
         };
-        open = open && batch.send(&mut target, inbound).await.is_ok();
+        open = open && progress.wrote(&batch.send(&mut target, inbound).await);
         let ended = match last {
             Some(true) => true,
-            // 没有结束记录就断开：对命令 1 这是正常情形，所以仍当作结束
-            Some(false) => inbound.fill().await? == 0,
+            // 没有结束记录就断开：对命令 1 这是正常情形，所以仍当作结束，
+            // 除非断在一条记录中间
+            Some(false) => {
+                let closed = inbound.fill().await? == 0;
+                if closed && inbound.is_mid_record() {
+                    return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
+                }
+                closed
+            }
             None => false,
         };
         progress.moved();
@@ -199,7 +228,8 @@ async fn upload(
             if open {
                 let _ = target.shutdown().await;
             }
-            progress.half_closed.store(true, Relaxed);
+            progress.uploaded.store(true, Relaxed);
+            progress.half_close();
             return Ok(());
         }
     }
@@ -269,6 +299,12 @@ async fn download(
             Ok(Some(done)) => Ok(done),
             Err(e) => Err(e),
         };
+        let read = match read {
+            Ok((_, 0)) if progress.target_reset.load(Relaxed) => {
+                Err(ErrorKind::ConnectionReset.into())
+            }
+            read => read,
+        };
         let started = head.is_empty();
         let (out, len) = match read {
             Ok(done) => done,
@@ -288,7 +324,7 @@ async fn download(
         if len == 0 {
             if started && reuse {
                 client.end().await?;
-                progress.half_closed.store(true, Relaxed);
+                progress.half_close();
                 return Ok(());
             }
             if !started {
@@ -353,4 +389,39 @@ fn read_in_place(
     };
     encoder.commit(&plan, len, now, &mut out);
     Ok(Some((out, len)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// 从半关闭之后最后一次动静算起，不是从连接建立算起
+    #[tokio::test(start_paused = true)]
+    async fn half_closed_connection_gets_the_full_idle_time() {
+        let progress = Progress::default();
+        let start = Instant::now();
+        let events = async {
+            sleep(HOUR * 5 - Duration::from_secs(10)).await;
+            progress.half_close();
+            sleep(HOUR / 2).await;
+            progress.moved();
+            std::future::pending().await
+        };
+        tokio::select! {
+            _ = progress.stalled() => {}
+            () = events => {}
+        }
+        let quiet = start.elapsed() - HOUR * 11 / 2;
+        assert!(quiet > HOUR - Duration::from_secs(20) && quiet < HOUR * 11 / 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_connection_may_stay_idle() {
+        let progress = Progress::default();
+        let result = tokio::time::timeout(HOUR * 1000, progress.stalled()).await;
+        assert!(result.is_err());
+    }
 }

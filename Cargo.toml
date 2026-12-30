@@ -19,7 +19,7 @@ socket2 = "0.6.7"
 tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time", "sync"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "net", "io-util", "process", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "net", "io-util", "process", "rt", "test-util", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

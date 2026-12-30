@@ -325,6 +325,11 @@ impl Decoder {
         (self.seq > 0 || self.pending.is_some()).then_some(&self.salt)
     }
 
+    /// 是否已解开一条记录的头、还在等它剩下的部分
+    pub fn is_mid_record(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// 从 `input` 开头解出至多一条记录，原地解密。返回用掉的字节数；
     /// 事件为空表示要更多数据，这时也可能已用掉一部分。出错后不能再用
     pub fn decode(&mut self, input: &mut [u8]) -> Result<(usize, Option<Event>), Error> {

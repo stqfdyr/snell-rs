@@ -73,6 +73,11 @@ impl<'a> Inbound<'a> {
         .await
     }
 
+    /// 对端关闭时，最后一条记录是否没有收全
+    pub fn is_mid_record(&self) -> bool {
+        self.decoder.is_mid_record() || self.at < self.data.len()
+    }
+
     /// 等下一条记录；`None` 表示对端关闭
     pub async fn next(&mut self) -> io::Result<Option<Event>> {
         loop {

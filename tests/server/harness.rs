@@ -44,13 +44,18 @@ pub struct Server {
     pub profile: Arc<Profile>,
     program: PathBuf,
     /// 放配置和防重放记录
-    directory: PathBuf,
+    pub directory: PathBuf,
     child: Child,
 }
 
 impl Server {
     /// `options` 是追加到配置里的行
     pub async fn start(program: PathBuf, options: &str) -> Self {
+        Self::start_limited(program, options, None).await
+    }
+
+    /// 给出 `files` 时只许打开这么多个描述符，而且日志没人收
+    pub async fn start_limited(program: PathBuf, options: &str, files: Option<u32>) -> Self {
         let addr = SocketAddr::from((own_ip(), 7000));
         let psk: String = random::<16>().iter().map(|b| format!("{b:02x}")).collect();
         let directory = std::env::temp_dir().join(format!("snell-test-{psk}"));
@@ -58,7 +63,7 @@ impl Server {
         let text =
             format!("[snell-server]\nlisten = {addr}\npsk = {psk}\nmode = default\n{options}\n");
         std::fs::write(directory.join("snell.conf"), text).unwrap();
-        let child = spawn(&program, &directory);
+        let child = spawn(&program, &directory, files);
         let mut server = Self {
             addr,
             profile: Arc::new(Profile::new(psk.as_bytes())),
@@ -86,7 +91,7 @@ impl Server {
 
     pub async fn restart(&mut self) {
         self.child.kill().await.unwrap();
-        self.child = spawn(&self.program, &self.directory);
+        self.child = spawn(&self.program, &self.directory, None);
         self.ready().await;
     }
 
@@ -101,18 +106,30 @@ impl Drop for Server {
     }
 }
 
-fn spawn(program: &Path, directory: &Path) -> Child {
+fn spawn(program: &Path, directory: &Path, files: Option<u32>) -> Child {
     let mut command = Command::new(program);
+    if let Some(files) = files {
+        command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("ulimit -n {files}; exec \"$0\" \"$@\""))
+            .arg(program);
+    }
     command
         .arg("-c")
         .arg(directory.join("snell.conf"))
         .env("STATE_DIRECTORY", directory)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    if std::env::var_os("SNELL_LOG").is_none() {
+    if files.is_some() {
+        command.stderr(Stdio::piped());
+    } else if std::env::var_os("SNELL_LOG").is_none() {
         command.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    command.spawn().unwrap()
+    let mut child = command.spawn().unwrap();
+    // 读端关掉，之后每次写日志都会出错
+    drop(child.stderr.take());
+    child
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -189,7 +206,7 @@ impl Client {
         .await
     }
 
-    /// 一边发完 `wire` 一边收，直到第一个不是数据的事件
+    /// 一边发 `wire` 一边收，直到第一个不是数据的事件。发没发完由对端核对
     pub async fn exchange(&mut self, wire: &[u8]) -> (Vec<u8>, Got) {
         let (mut reader, mut writer) = self.stream.split();
         let mut all = Vec::new();
@@ -201,8 +218,7 @@ impl Client {
                 }
             }
         };
-        let (sent, end) = tokio::join!(writer.write_all(wire), receive);
-        sent.unwrap();
+        let (_, end) = tokio::join!(writer.write_all(wire), receive);
         (all, end)
     }
 

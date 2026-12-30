@@ -145,7 +145,13 @@ async fn receive(socket: &UdpSocket) -> Option<(Vec<u8>, std::net::SocketAddr)> 
     Some((data, from))
 }
 
-/// `dual.test` 有 127.0.0.1 与 ::1 两个地址，`four.test` 只有前一个，其余域名不存在
+/// 供测试用的域名，都有 127.0.0.1：
+/// - `dual.test` 还有 ::1
+/// - `far.test` 还有一个本机没有路由可去的 IPv6 地址（要在没有 IPv6 默认路由的地方测）
+/// - `mute.test` 查 IPv6 时没有回应
+/// - `flaky.test` 第一秒内查询都失败
+///
+/// 其余域名不存在
 async fn dns() -> String {
     let ip = own_ip();
     let socket = UdpSocket::bind((ip, 53))
@@ -153,40 +159,58 @@ async fn dns() -> String {
         .expect("needs to listen on port 53");
     tokio::spawn(async move {
         let mut data = [0; 512];
+        let mut flaky_since = None;
         while let Ok((len, from)) = socket.recv_from(&mut data).await {
             // 头 12 字节，然后是域名，以 0 结尾，再是类型与类别
             let name_end = 12 + data[12..len].iter().position(|b| *b == 0).unwrap() + 1;
-            let is = |name: &[u8]| data[12..name_end].eq_ignore_ascii_case(name);
-            let (dual, four) = (is(b"\x04dual\x04test\0"), is(b"\x04four\x04test\0"));
-            let known = dual || four;
-            let address: Option<Vec<u8>> = match data[name_end + 1] {
-                1 if known => Some(vec![127, 0, 0, 1]),
-                28 if dual => Some(std::net::Ipv6Addr::LOCALHOST.octets().to_vec()),
+            let first_label = &data[13..13 + usize::from(data[12])].to_ascii_lowercase();
+            let is_ipv6 = data[name_end + 1] == 28;
+            let v6 = |text: &str| Some(text.parse::<std::net::Ipv6Addr>().unwrap());
+            let (code, second) = match &first_label[..] {
+                b"dual" => (0, v6("::1")),
+                b"far" => (0, v6("2001:db8:dead::1")),
+                b"four" => (0, None),
+                b"mute" if is_ipv6 => continue,
+                b"mute" => (0, None),
+                b"flaky" => {
+                    let since = flaky_since.get_or_insert_with(std::time::Instant::now);
+                    let failing = since.elapsed() < Duration::from_secs(1);
+                    (if failing { 2 } else { 0 }, None)
+                }
+                _ => (3, None),
+            };
+            let address = match (code, is_ipv6, second) {
+                (0, false, _) => Some(vec![127, 0, 0, 1]),
+                (0, true, Some(ip)) => Some(ip.octets().to_vec()),
                 _ => None,
             };
             let mut out = data[..name_end + 4].to_vec();
             out[2] = 0x81;
-            out[3] = if known { 0x80 } else { 0x83 };
+            out[3] = 0x80 | code;
             out[6..12].copy_from_slice(&[0, u8::from(address.is_some()), 0, 0, 0, 0]);
             if let Some(address) = address {
-                out.extend([
-                    0xc0,
-                    12,
-                    0,
-                    data[name_end + 1],
-                    0,
-                    1,
-                    0,
-                    0,
-                    0,
-                    60,
-                    0,
-                    address.len() as u8,
-                ]);
+                // 指回域名、类型、类别、有效期 60 秒、长度
+                out.extend([0xc0, 12, 0, data[name_end + 1], 0, 1, 0, 0, 0, 60, 0]);
+                out.push(address.len() as u8);
                 out.extend(address);
             }
             let _ = socket.send_to(&out, from).await;
         }
     });
     format!("dns = {ip}")
+}
+
+/// 目标不收上传、只发来 `partial` 就重置；返回客户端收到的内容与结局
+async fn reset_during_upload(server: &Server, origin: &Origin, command: u8) -> (Vec<u8>, Got) {
+    let mut client = server.connect().await;
+    let mut target = origin.open(&mut client, command).await;
+    target.write_all(b"partial").await.unwrap();
+    // 多到收发缓冲都装不下
+    let wire = client.encode(&vec![7; 12_000_000]);
+    let reset = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        target.set_zero_linger().unwrap();
+        drop(target);
+    };
+    tokio::join!(client.exchange(&wire), reset).0
 }

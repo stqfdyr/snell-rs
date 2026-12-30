@@ -5,6 +5,7 @@ use crate::{
     dial::{Dialer, tune},
     handshake::{Salts, Waiting},
     inbound::Inbound,
+    lock, log,
     proto::{Decoder, Event, Profile, REPLY_PONG, Request, error_reply},
     relay::{Outbound, Stop, relay},
     udp,
@@ -20,6 +21,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
+    task::JoinSet,
     time::{sleep, timeout},
 };
 
@@ -31,8 +33,9 @@ const MAX_WAITING: u64 = 4096;
 /// 复用连接等下一个请求的时限。要比客户端留着连接的时间（约 180 秒）长，
 /// 否则客户端可能正好用上一条刚被我们关掉的连接
 const REUSE_IDLE: Duration = Duration::from_secs(300);
-/// 关闭前等客户端收完的时限
-const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// 关闭前等客户端收完的时限。正常的客户端一收完就关；收得慢的客户端若还在发数据，
+/// 关早了内核会发 RST，没收完的就丢了
+const CLOSE_WAIT: Duration = Duration::from_secs(300);
 
 struct Shared {
     profile: Arc<Profile>,
@@ -42,13 +45,15 @@ struct Shared {
     verbose: bool,
 }
 
-/// 运行服务。只有启动失败才返回
+/// 运行服务。只有启动失败或监听意外停止才返回
 pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<(), String> {
     let salts = match state {
         Some(directory) => Salts::stored_in(directory)
             .map_err(|e| format!("cannot use replay records in {}: {e}", directory.display()))?,
         None => {
-            eprintln!("no state directory, replay records will be lost on restart");
+            log(format_args!(
+                "no state directory, replay records will be lost on restart"
+            ));
             Salts::in_memory()
         }
     };
@@ -69,12 +74,15 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         listeners.push(
             listen(address, separate).map_err(|e| format!("cannot listen on {address}: {e}"))?,
         );
-        eprintln!("listening on {address}");
+        log(format_args!("listening on {address}"));
     }
+    let mut accepting = JoinSet::new();
     for listener in listeners {
-        tokio::spawn(accept(listener, shared.clone()));
+        accepting.spawn(accept(listener, shared.clone()));
     }
-    std::future::pending().await
+    // 不会自己结束，只可能是程序出错。退出后由 systemd 重启，好过活着却不收连接
+    accepting.join_next().await;
+    Err("stopped accepting connections".into())
 }
 
 /// 每条连接要占两个描述符，默认的软上限 1024 不够用。返回提高后的上限
@@ -112,13 +120,13 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
                     if let Err(e) = serve(stream, &shared).await
                         && shared.verbose
                     {
-                        eprintln!("[{peer}] {e}");
+                        log(format_args!("[{peer}] {e}"));
                     }
                 });
             }
             Err(e) => {
                 // 多半是描述符用完了；等一等，别空转
-                eprintln!("cannot accept a connection: {e}");
+                log(format_args!("cannot accept a connection: {e}"));
                 sleep(Duration::from_millis(100)).await;
             }
         }
@@ -153,16 +161,11 @@ async fn first_request(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result
             }
             (Ok(Some(Event::Data(range))), Some(salt)) => {
                 let record = inbound.bytes(range);
-                if !shared
-                    .salts
-                    .lock()
-                    .expect("no panic while locked")
-                    .insert(&salt)
-                {
-                    "replayed connection".into()
-                } else if Request::parse(record).is_none() {
-                    // 把服务端发出的数据原样发回来，也能走到这里
+                if Request::parse(record).is_none() {
+                    // 把服务端发出的数据原样发回来，也能走到这里，所以要先于记盐检查
                     "malformed request".into()
+                } else if !lock(&shared.salts).insert(&salt) {
+                    "replayed connection".into()
                 } else {
                     return Ok(record.to_vec());
                 }

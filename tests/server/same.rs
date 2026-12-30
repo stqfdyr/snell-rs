@@ -277,3 +277,16 @@ async fn udp_accepts_strangers_and_survives_bad_targets() {
         .concat()
     );
 }
+
+/// 上传正堵着时目标重置，也不当作正常结束
+///
+/// 内核只报告一次重置，可能被上传的方向先得知，所以要多试几次
+#[tokio::test]
+async fn target_reset_during_upload_is_not_a_clean_end() {
+    let (server, origin) = (server().await, Origin::new().await);
+    for _ in 0..10 {
+        let (data, end) = reset_during_upload(&server, &origin, 5).await;
+        assert_eq!(data, b"\0partial");
+        assert_ne!(end, Got::End);
+    }
+}

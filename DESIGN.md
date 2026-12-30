@@ -45,25 +45,30 @@ must do, `tests/server/better.rs` covers this table.
 | Replay after a restart | Accepted, contacts the target again | Refused: used salts are stored on disk |
 | Bytes from someone without the key | Closed as soon as the first record header is complete, which reveals its length | No answer; closed after a random 10 to 30 s, whatever was sent |
 | No handshake | Closed after exactly 10 s | As above |
-| Upload tampered with on the way | The target sees a normal end | The target sees a reset |
+| Upload tampered with, reset, or cut inside a record | The target sees a normal end | The target sees a reset |
 | Target resets, command 1 | Looks like a normal end | Ends in the middle of a record |
 | IPv6 address of a name refuses | Fails | Tries IPv4, and the other way round |
+| DNS never answers the IPv6 query | Connects after 5 to 34 s | Uses IPv4 after 50 ms |
+| DNS fails once in a UDP session | That name stays dead for the session | The next packet asks again |
+| Slow client on command 1, target done | Drops what the client has not read yet | Waits up to 5 min for the client to finish |
 | Target does not answer | Fails after 135 s | Fails after 10 s |
-| Targets on this machine or a private network | Allowed | Refused unless `allow-private = true`; includes this machine's public addresses, since reaching them from inside bypasses the firewall |
+| Targets on this machine or a private network | Allowed | Refused unless `allow-private = true`; includes every address routed to this machine, public ones too, since reaching them from inside bypasses the firewall |
 | Reused connection waiting for a request | Closed after 180 s | 300 s, longer than clients keep it, so they never pick one that is closing |
 | One side finished, the other silent | Kept for over 20 min | Closed after an hour |
 | UDP session without packets | Kept for over 20 min | Closed after 5 min |
 
 A tunnel that is open on both sides is never closed for being idle. TCP
-keepalive notices a dead peer after about 5 minutes.
+keepalive notices a dead peer after about 5 minutes, or the kernel's
+retransmission limit after about 15 when data was on its way.
 
 ## Decisions worth remembering
 
 Numbers are from the lab machine, one core, without VAES.
 
 - **No rate limit on handshakes.** A connection without the key costs about
-  40 µs of CPU, against 50 µs on the official server. A limit would also hit real clients, because nothing tells them apart
-  before the key derivation has run.
+  40 µs of CPU, against 50 µs on the official server. A limit would also hit
+  real clients, because nothing tells them apart before the key derivation has
+  run.
 - **At most 4096 unauthenticated connections**, or a quarter of the file
   descriptors. Beyond that the oldest is dropped: a real client authenticates
   within one round trip, so the oldest are the silent ones.
@@ -81,9 +86,14 @@ Numbers are from the lab machine, one core, without VAES.
   these.
 - Replay records keep the last 262,144 to 524,288 connections. Older traffic
   can be replayed.
-- A client that disappears without an end marker looks like a normal end to the
-  target. With command 1 clients do this routinely, so the two cannot be told
-  apart.
+- Replay records are not forced to disk one by one. A power failure can lose
+  the last half minute or so.
+- A client that closes its connection between two records, without an end
+  marker, looks like a normal end to the target. With command 1 clients do this
+  routinely. With command 5 it could be treated as an error, but only once it is
+  known that Surge always sends the marker.
+- When the server itself is stopped, both sides of its connections see a normal
+  close.
 - `/etc/resolv.conf` is read at startup only.
 - `egress-interface` and the `unshaped` and `unsafe-raw` modes are refused.
 

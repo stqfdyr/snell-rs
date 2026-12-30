@@ -2,8 +2,9 @@
 
 use crate::{
     buffer::Buffer,
-    dial::Dialer,
+    dial::{DialError, Dialer},
     inbound::Inbound,
+    lock,
     proto::{Datagram, Event, Host, REPLY_TUNNEL, Target, datagram_source},
     relay::Outbound,
 };
@@ -39,10 +40,10 @@ pub async fn serve(
     client.send(&[REPLY_TUNNEL]).await?;
     let (socket, dual) = bind()?;
     let last = std::sync::Mutex::new(Instant::now());
-    let active = || *last.lock().expect("no panic while locked") = Instant::now();
+    let active = || *lock(&last) = Instant::now();
     let idle = async {
         loop {
-            let deadline = *last.lock().expect("no panic while locked") + IDLE;
+            let deadline = *lock(&last) + IDLE;
             if deadline <= Instant::now() {
                 return;
             }
@@ -79,7 +80,7 @@ async fn to_targets(
     dialer: &Arc<Dialer>,
     active: impl Fn(),
 ) -> io::Result<()> {
-    // 每个目标只判断或解析一次，同一会话里不换地址；None 表示不许访问或解析不了
+    // 每个目标只判断或解析一次，同一会话里不换地址；None 表示不许访问
     let mut known: HashMap<Target, Option<SocketAddr>> = HashMap::new();
     let mut resolving = JoinSet::new();
     loop {
@@ -101,13 +102,19 @@ async fn to_targets(
                     let (dialer, payload) = (dialer.clone(), payload.to_vec());
                     resolving.spawn(async move {
                         let found = dialer.resolve(&target).await;
-                        (target, found.ok().map(|all| all[0]), payload)
+                        (target, found, payload)
                     });
                 }
                 continue;
             }
-            Some(Ok((target, address, payload))) = resolving.join_next() => {
-                remember(&mut known, target.clone(), address);
+            Some(Ok((target, found, payload))) = resolving.join_next() => {
+                let address = match found {
+                    Ok(address) => Some(address),
+                    Err(DialError::FORBIDDEN) => None,
+                    // 解析失败可能只是一时的，不记住，下一个包再试
+                    Err(_) => continue,
+                };
+                remember(&mut known, target, address);
                 (address, payload)
             }
         };

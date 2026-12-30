@@ -1,6 +1,6 @@
 //! 对付没有密钥的人：重放、占着连接不说话、探测。
 
-use crate::proto::SALT_LEN;
+use crate::{lock, log, proto::SALT_LEN};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -24,6 +24,78 @@ pub struct Salts {
 struct SaltFile {
     path: PathBuf,
     file: File,
+    /// 文件里完整写好的部分有多长
+    len: u64,
+    /// 还没写进去的
+    unsaved: Vec<u8>,
+    /// 上一次没写成。只在变化时说一声，免得刷屏
+    failing: bool,
+}
+
+impl SaltFile {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata()?.len() / 8 * 8;
+        // 上次写到一半的残余去掉，后面的才能对齐
+        file.set_len(len)?;
+        Ok(Self {
+            len,
+            path,
+            file,
+            unsaved: Vec::new(),
+            failing: false,
+        })
+    }
+
+    /// 磁盘出问题不该让代理停下：写不进去的留着，下次一起写
+    fn store(&mut self, id: [u8; 8]) {
+        self.unsaved.extend(id);
+        let result = self.flush();
+        if result.is_err() != self.failing {
+            self.failing = result.is_err();
+            match result {
+                Ok(()) => log(format_args!("replay records are stored again")),
+                Err(e) => log(format_args!(
+                    "cannot store replay records, will keep trying: {e}"
+                )),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.failing {
+            self.file.set_len(self.len)?;
+        }
+        if let Err(e) = self.file.write_all(&self.unsaved) {
+            // 可能写进了一部分
+            let _ = self.file.set_len(self.len);
+            return Err(e);
+        }
+        self.len += self.unsaved.len() as u64;
+        self.unsaved.clear();
+        Ok(())
+    }
+
+    /// 现有文件改作上一代，另开一个
+    fn rotate(&mut self) {
+        // 一直写不进去时也只留两代，与内存里一样
+        let excess = self.unsaved.len().saturating_sub(2 * GENERATION * 8);
+        self.unsaved.drain(..excess);
+        let result =
+            fs::rename(&self.path, older(&self.path)).and_then(|()| Self::open(self.path.clone()));
+        match result {
+            Ok(new) => {
+                let unsaved = std::mem::take(&mut self.unsaved);
+                *self = Self {
+                    unsaved,
+                    failing: self.failing,
+                    ..new
+                };
+            }
+            // 接着写原来的文件，只是多占些地方
+            Err(e) => log(format_args!("cannot rotate replay records: {e}")),
+        }
+    }
 }
 
 impl Salts {
@@ -38,15 +110,10 @@ impl Salts {
     /// 存在 `directory` 里，重启后仍然认得
     pub fn stored_in(directory: &Path) -> io::Result<Self> {
         let path = directory.join("salts");
-        let previous = load(&older(&path))?;
-        let current = load(&path)?;
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        // 上次写到一半的残余去掉，后面的才能对齐
-        file.set_len(file.metadata()?.len() / 8 * 8)?;
         Ok(Self {
-            current,
-            previous,
-            file: Some(SaltFile { path, file }),
+            previous: load(&older(&path))?,
+            current: load(&path)?,
+            file: Some(SaltFile::open(path)?),
         })
     }
 
@@ -57,29 +124,16 @@ impl Salts {
         if self.previous.contains(&id) || !self.current.insert(id) {
             return false;
         }
-        if let Err(e) = self.store(head) {
-            // 磁盘出问题不该让代理停下，继续只记在内存里
-            eprintln!("cannot store replay records, they will be lost on restart: {e}");
-            self.file = None;
-        }
-        true
-    }
-
-    fn store(&mut self, id: [u8; 8]) -> io::Result<()> {
         if let Some(file) = &mut self.file {
-            file.file.write_all(&id)?;
+            file.store(head);
         }
         if self.current.len() >= GENERATION {
             self.previous = std::mem::take(&mut self.current);
             if let Some(file) = &mut self.file {
-                fs::rename(&file.path, older(&file.path))?;
-                file.file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&file.path)?;
+                file.rotate();
             }
         }
-        Ok(())
+        true
     }
 }
 
@@ -117,7 +171,7 @@ impl Waiting {
 
     pub fn enter(&self) -> Place<'_> {
         let (sender, evicted) = oneshot::channel();
-        let mut list = self.list.lock().expect("no panic while locked");
+        let mut list = lock(&self.list);
         let (next, waiting) = &mut *list;
         *next += 1;
         waiting.insert(*next, sender);
@@ -147,12 +201,7 @@ impl Place<'_> {
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
-        self.waiting
-            .list
-            .lock()
-            .expect("no panic while locked")
-            .1
-            .remove(&self.id);
+        lock(&self.waiting.list).1.remove(&self.id);
     }
 }
 
@@ -199,6 +248,32 @@ mod tests {
         // 只留两代，更早的忘掉，占用因此有上限
         assert!(salts.insert(&salt(0)));
         assert!(!salts.insert(&salt(GENERATION)));
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// 写不进磁盘期间的盐也不丢，恢复后补写
+    #[test]
+    fn stores_salts_once_the_disk_recovers() {
+        let directory = std::env::temp_dir().join(format!("snell-rs-disk-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("salts");
+        let mut salts = Salts::stored_in(&directory).unwrap();
+        assert!(salts.insert(&salt(1)));
+
+        // 只读的文件写不进去
+        let working = std::mem::replace(
+            &mut salts.file.as_mut().unwrap().file,
+            File::open(&path).unwrap(),
+        );
+        for n in 2..5 {
+            assert!(salts.insert(&salt(n)));
+        }
+        assert!(!Salts::stored_in(&directory).unwrap().current.contains(&2));
+
+        salts.file.as_mut().unwrap().file = working;
+        assert!(salts.insert(&salt(5)));
+        let mut salts = Salts::stored_in(&directory).unwrap();
+        assert!((1..6).all(|n| !salts.insert(&salt(n))));
         fs::remove_dir_all(&directory).unwrap();
     }
 

@@ -182,3 +182,203 @@ async fn oversized_udp_packet_does_not_break_the_session() {
     };
     assert_eq!(data[19..], *b"small");
 }
+
+/// 上传正堵着时目标重置，命令 1 也看得出来
+///
+/// 官方：客户端看到连接被重置
+#[tokio::test]
+async fn one_shot_reveals_target_reset_during_upload() {
+    let (server, origin) = (ours("allow-private = true").await, Origin::new().await);
+    for _ in 0..10 {
+        let (data, end) = reset_during_upload(&server, &origin, 1).await;
+        assert_eq!(data, b"\0partial");
+        assert_eq!(end, Got::CutOff);
+    }
+}
+
+/// 上传中断时目标看到重置
+///
+/// 官方：目标看到的是正常结束，会把残缺的上传当成完整的
+#[tokio::test]
+async fn broken_upload_resets_the_target() {
+    let (server, origin) = (ours("allow-private = true").await, Origin::new().await);
+    for command in [1, 5] {
+        for reset in [true, false] {
+            let mut client = server.connect().await;
+            let mut target = origin.open(&mut client, command).await;
+            client.send(b"part").await;
+            read(&mut target, 4).await;
+            if reset {
+                client.stream.set_zero_linger().unwrap();
+            } else {
+                let wire = client.encode(&[9; 3000]);
+                let cut = &wire[..wire.len() - 1];
+                client.stream.write_all(cut).await.unwrap();
+            }
+            drop(client);
+            let end = outcome(&mut target).await;
+            assert!(end.is_err(), "command {command}, reset {reset}");
+        }
+    }
+}
+
+/// 已经完整上传的数据，不因客户端随后消失而受损
+///
+/// 官方：没有对照过
+#[tokio::test]
+async fn finished_upload_survives_a_vanishing_client() {
+    let (server, origin) = (ours("allow-private = true").await, Origin::new().await);
+    let mut client = server.connect().await;
+    let mut target = origin.open(&mut client, 5).await;
+    client.send(&[3; 100_000]).await;
+    client.end().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.stream.set_zero_linger().unwrap();
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(read(&mut target, 100_000).await, [3; 100_000]);
+    assert_eq!(outcome(&mut target).await.unwrap(), 0);
+}
+
+/// 收得慢、同时还在发数据的客户端，能收全目标最后发来的内容
+///
+/// 官方：1.5 MB 只收到 0.05 MB
+#[tokio::test]
+async fn slow_client_receives_the_whole_tail() {
+    const LEN: usize = 1_500_000;
+    let (server, origin) = (ours("allow-private = true").await, Origin::new().await);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(32 << 10).unwrap();
+    let stream = socket.connect(server.addr).await.unwrap();
+    let mut client = Client::over(stream, &server.profile);
+    let mut target = origin.open(&mut client, 1).await;
+    target.write_all(&vec![5; LEN]).await.unwrap();
+    drop(target);
+    let mut received = 0;
+    while received < LEN + 1 {
+        let Got::Data(data) = client.next().await else {
+            panic!("only {received} bytes arrived")
+        };
+        received += data.len();
+        client.send(b"window update").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(client.next().await, Got::Closed);
+}
+
+/// 域名的 IPv6 查询没有回应时，马上用 IPv4
+///
+/// 官方：等 5 到 34 秒才连上
+#[tokio::test]
+async fn unanswered_ipv6_query_does_not_hold_up_ipv4() {
+    let options = format!("allow-private = true\n{}", dns().await);
+    let (server, origin) = (ours(&options).await, Origin::new().await);
+    let mut client = server.connect().await;
+    let start = std::time::Instant::now();
+    client.send(&connect(5, "mute.test", origin.port)).await;
+    origin.accept().await;
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// UDP 会话不记住 DNS 的一时失败
+///
+/// 官方：同一会话里一直不通
+#[tokio::test]
+async fn udp_recovers_after_a_dns_failure() {
+    let options = format!("allow-private = true\n{}", dns().await);
+    let server = ours(&options).await;
+    let (mut client, origin, port) = open_udp(&server).await;
+    let packet = named_datagram("flaky.test", port, b"x");
+    send_datagram(&mut client, &packet).await;
+    assert!(receive(&origin).await.is_none());
+    for _ in 0..5 {
+        send_datagram(&mut client, &packet).await;
+        if receive(&origin).await.is_some() {
+            return;
+        }
+    }
+    panic!("still failing after the DNS server recovered");
+}
+
+/// 描述符用完、日志又写不出去，过后照样收新连接
+///
+/// 官方：没有对照过
+#[tokio::test]
+async fn survives_running_out_of_files_without_a_log_reader() {
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_snell-rs"));
+    let server = Server::start_limited(program, "allow-private = true", Some(40)).await;
+    let origin = Origin::new().await;
+    let mut held = Vec::new();
+    for _ in 0..200 {
+        let attempt = TcpStream::connect(server.addr);
+        if let Ok(Ok(stream)) = timeout(Duration::from_millis(300), attempt).await {
+            held.push(stream);
+        }
+    }
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    origin.open(&mut server.connect().await, 5).await;
+}
+
+/// 没有密钥的人把截获的服务端数据发回来，不会占用防重放记录
+#[tokio::test]
+async fn reflected_traffic_is_not_recorded() {
+    let (server, origin) = (ours("allow-private = true").await, Origin::new().await);
+    let recorded = || {
+        let file = server.directory.join("salts");
+        std::fs::metadata(file).unwrap().len()
+    };
+    let mut client = server.connect().await;
+    let mut target = origin.open(&mut client, 5).await;
+    target.write_all(b"hello").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut captured = vec![0; 65536];
+    let len = client.stream.read(&mut captured).await.unwrap();
+    let before = recorded();
+    assert!(silent_after(&server, &captured[..len], Duration::from_millis(300)).await);
+    assert_eq!(recorded(), before);
+}
+
+/// 本机的每一个地址都拦，描述符用完时也一样；UDP 不选没有路由可去的地址
+///
+/// 官方：不拦
+#[tokio::test]
+#[ignore = "needs the network namespace set up by tests/run.sh"]
+async fn own_public_addresses_are_refused() {
+    let server = ours("").await;
+    for host in [
+        "203.0.113.10",
+        "203.0.113.11",
+        "2001:db8::10",
+        "2001:db8::11",
+        // 整段路由到本机，网卡上看不到
+        "2001:db8:1::77",
+    ] {
+        let mut client = server.connect().await;
+        client.send(&connect(5, host, 22)).await;
+        let refused = failure(0xff, "destination not allowed");
+        assert_eq!(client.next().await, refused, "{host}");
+    }
+
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_snell-rs"));
+    let server = Server::start_limited(program, "", Some(60)).await;
+    let own = UdpSocket::bind("203.0.113.10:0").await.unwrap();
+    let port = own.local_addr().unwrap().port().to_be_bytes();
+    let (mut client, ..) = open_udp(&server).await;
+    let mut held = Vec::new();
+    for _ in 0..40 {
+        let mut other = server.connect().await;
+        other.send(&[1, 6, 0]).await;
+        held.push(other);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let packet = [&[1, 0, 4, 203, 0, 113, 10], &port[..], b"x"].concat();
+    send_datagram(&mut client, &packet).await;
+    assert!(receive(&own).await.is_none());
+
+    let options = format!("allow-private = true\n{}", dns().await);
+    let server = ours(&options).await;
+    let (mut client, origin, port) = open_udp(&server).await;
+    send_datagram(&mut client, &named_datagram("far.test", port, b"x")).await;
+    assert!(receive(&origin).await.is_some());
+}

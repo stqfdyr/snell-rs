@@ -10,26 +10,32 @@ use hickory_resolver::{
     net::runtime::TokioRuntimeProvider,
     proto::rr::Name,
 };
-use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use std::{
-    io::{self, ErrorKind},
+    collections::VecDeque,
+    io::{self, ErrorKind, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::AsFd,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     net::TcpStream,
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 
 /// 从开始解析到连上的总时限
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 一个地址这么久没连上，就同时试下一个（RFC 8305 的建议值）
 const NEXT_ATTEMPT: Duration = Duration::from_millis(250);
+/// 首选的一族后有结果时，另一族最多等它这么久（RFC 8305 的建议值）
+const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+/// 每族最多用这么多个地址，免得一个域名带几千个地址来拖住服务
+const MAX_ADDRESSES: usize = 16;
 
 /// 连不上目标。代码和文字随错误应答发给客户端，取值与官方一致
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct DialError {
     pub code: u8,
     pub message: &'static str,
@@ -40,7 +46,7 @@ impl DialError {
         code: 0x64,
         message: "DNS Failed",
     };
-    const FORBIDDEN: Self = Self {
+    pub const FORBIDDEN: Self = Self {
         code: 0xff,
         message: "destination not allowed",
     };
@@ -62,120 +68,211 @@ impl From<io::Error> for DialError {
 }
 
 pub struct Dialer {
-    resolver: TokioResolver,
-    families: Families,
-    allow_private: bool,
+    /// 每族地址一个，首选的在前
+    resolvers: Vec<Arc<TokioResolver>>,
+    /// 用来挡掉本机地址；`None` 表示允许访问内网和本机
+    routes: Option<Routes>,
 }
 
 impl Dialer {
     pub fn new(config: &Config) -> Result<Self, String> {
-        let provider = TokioRuntimeProvider::default();
-        let mut builder = if config.dns.is_empty() {
-            TokioResolver::builder(provider)
-                .map_err(|e| format!("cannot read /etc/resolv.conf: {e}"))?
+        use LookupIpStrategy::{Ipv4Only, Ipv6Only};
+        let families: &[_] = match config.families {
+            Families::PreferIpv4 => &[Ipv4Only, Ipv6Only],
+            Families::PreferIpv6 => &[Ipv6Only, Ipv4Only],
+            Families::OnlyIpv4 => &[Ipv4Only],
+            Families::OnlyIpv6 => &[Ipv6Only],
+        };
+        let resolvers = families.iter().map(|family| resolver(&config.dns, *family));
+        let routes = if config.allow_private {
+            None
         } else {
-            let servers = config
-                .dns
-                .iter()
-                .map(|ip| NameServerConfig::udp_and_tcp(*ip))
-                .collect();
-            TokioResolver::builder_with_config(ResolverConfig::from_name_servers(servers), provider)
+            let routes = Routes::open();
+            Some(routes.map_err(|e| format!("cannot query the routing table: {e}"))?)
         };
-        builder.options_mut().ip_strategy = match config.families {
-            Families::PreferIpv4 => LookupIpStrategy::Ipv4AndIpv6,
-            Families::PreferIpv6 => LookupIpStrategy::Ipv6AndIpv4,
-            Families::OnlyIpv4 => LookupIpStrategy::Ipv4Only,
-            Families::OnlyIpv6 => LookupIpStrategy::Ipv6Only,
-        };
-        let resolver = builder
-            .build()
-            .map_err(|e| format!("cannot set up DNS: {e}"))?;
         Ok(Self {
-            resolver,
-            families: config.families,
-            allow_private: config.allow_private,
+            resolvers: resolvers.collect::<Result<_, _>>()?,
+            routes,
         })
     }
 
-    pub async fn connect(&self, target: &Target) -> Result<TcpStream, DialError> {
-        let attempt = async {
-            let addresses = self.resolve(target).await?;
-            Ok(race(addresses).await?)
-        };
-        let timed_out = |_| Err(io::Error::from(ErrorKind::TimedOut).into());
-        timeout(CONNECT_TIMEOUT, attempt)
-            .await
-            .unwrap_or_else(timed_out)
-    }
-
     pub fn allows(&self, ip: IpAddr) -> bool {
-        self.allow_private || !(is_private(ip) || is_this_machine(ip))
+        // 问不出结果就当作不允许
+        let outside = |routes: &Routes| !is_private(ip) && routes.leads_out(ip).unwrap_or(false);
+        self.routes.as_ref().is_none_or(outside)
     }
 
-    /// 目标允许访问的地址，至少一个，按应该尝试的顺序
-    pub async fn resolve(&self, target: &Target) -> Result<Vec<SocketAddr>, DialError> {
-        let mut found: Vec<IpAddr> = match &target.host {
-            Host::Ip(ip) => vec![*ip],
-            Host::Name(name) => {
-                let mut name = Name::from_utf8(name).map_err(|_| DialError::DNS)?;
-                // 客户端给的都是完整域名，不套用 resolv.conf 里的 search
-                name.set_fqdn(true);
-                self.resolver
-                    .lookup_ip(name)
-                    .await
-                    .map_err(|_| DialError::DNS)?
-                    .iter()
-                    .collect()
+    pub async fn connect(&self, target: &Target) -> Result<TcpStream, DialError> {
+        match &target.host {
+            Host::Ip(ip) if !self.allows(*ip) => Err(DialError::FORBIDDEN),
+            Host::Ip(ip) => {
+                let attempt = connect(SocketAddr::new(*ip, target.port));
+                let result = timeout(CONNECT_TIMEOUT, attempt).await;
+                Ok(result.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))?)
             }
-        };
-        if found.is_empty() {
-            return Err(DialError::DNS);
+            Host::Name(name) => self.race(self.look_up(name)?, target.port).await,
         }
-        found.retain(|ip| self.allows(*ip));
-        if found.is_empty() {
-            return Err(DialError::FORBIDDEN);
-        }
-        Ok(alternate(found, self.families)
-            .map(|ip| SocketAddr::new(ip, target.port))
-            .collect())
     }
-}
 
-/// 两族地址交替排列，这样一族不通时第二次尝试就换到另一族
-fn alternate(found: Vec<IpAddr>, families: Families) -> impl Iterator<Item = IpAddr> {
-    let ipv6_first = families == Families::PreferIpv6;
-    let (first, second): (Vec<_>, Vec<_>) =
-        found.into_iter().partition(|ip| ip.is_ipv6() == ipv6_first);
-    let len = first.len().max(second.len());
-    (0..len)
-        .flat_map(move |i| [first.get(i).copied(), second.get(i).copied()])
-        .flatten()
-}
-
-/// 依次开始尝试，用最先连上的
-async fn race(addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
-    if let [only] = addresses[..] {
-        return connect(only).await;
-    }
-    let mut waiting = addresses.into_iter();
-    let mut running = JoinSet::new();
-    let mut failure: Option<io::Error> = None;
-    loop {
-        if let Some(address) = waiting.next() {
-            running.spawn(connect(address));
-        } else if running.is_empty() {
-            return Err(failure.unwrap_or_else(|| ErrorKind::NotFound.into()));
-        }
-        tokio::select! {
-            Some(done) = running.join_next() => match done.map_err(io::Error::other).flatten() {
-                Ok(stream) => return Ok(stream),
-                // 本机没有某一族网络时立刻得到“网络不可达”，它不说明目标的问题
-                Err(e) if failure.as_ref().is_none_or(|f| f.kind() == ErrorKind::NetworkUnreachable) => {
-                    failure = Some(e);
+    /// 依次开始尝试各个地址，用最先连上的
+    async fn race(&self, mut found: Lookup<'_>, port: u16) -> Result<TcpStream, DialError> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let mut next_attempt = Instant::now();
+        let mut running = JoinSet::new();
+        let mut more = true;
+        let mut failure: Option<io::Error> = None;
+        while more || !running.is_empty() {
+            let next = async {
+                sleep_until(next_attempt).await;
+                found.next().await
+            };
+            tokio::select! {
+                Some(done) = running.join_next() => match done.map_err(io::Error::other).flatten() {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => {
+                        // 本机没有某一族网络时立刻得到“网络不可达”，它不说明目标的问题
+                        if failure.as_ref().is_none_or(|f| f.kind() == ErrorKind::NetworkUnreachable) {
+                            failure = Some(e);
+                        }
+                        next_attempt = Instant::now();
+                    }
+                },
+                ip = next, if more => match ip {
+                    Some(ip) => {
+                        running.spawn(connect(SocketAddr::new(ip, port)));
+                        next_attempt = Instant::now() + NEXT_ATTEMPT;
+                    }
+                    None => more = false,
+                },
+                () = sleep_until(deadline) => {
+                    if !running.is_empty() {
+                        failure.get_or_insert(ErrorKind::TimedOut.into());
+                    }
+                    break;
                 }
-                Err(_) => {}
-            },
-            () = sleep(NEXT_ATTEMPT), if waiting.len() > 0 => {}
+            }
+        }
+        Err(failure.map_or_else(|| found.failure(), DialError::from))
+    }
+
+    /// 给 UDP 用的一个地址。UDP 发出去没有回音，不能像 TCP 那样换着试，
+    /// 只能先看本机有没有去那里的路由
+    pub async fn resolve(&self, target: &Target) -> Result<SocketAddr, DialError> {
+        let mut found = match &target.host {
+            Host::Ip(ip) if !self.allows(*ip) => return Err(DialError::FORBIDDEN),
+            Host::Ip(ip) => return Ok(SocketAddr::new(*ip, target.port)),
+            Host::Name(name) => self.look_up(name)?,
+        };
+        let mut last = None;
+        while let Some(ip) = found.next().await {
+            let address = SocketAddr::new(ip, target.port);
+            if has_route(address) {
+                return Ok(address);
+            }
+            last = Some(address);
+        }
+        last.ok_or_else(|| found.failure())
+    }
+
+    fn look_up(&self, name: &str) -> Result<Lookup<'_>, DialError> {
+        let mut name = Name::from_utf8(name).map_err(|_| DialError::DNS)?;
+        // 客户端给的都是完整域名，不套用 resolv.conf 里的 search
+        name.set_fqdn(true);
+        let mut running = JoinSet::new();
+        for (family, resolver) in self.resolvers.iter().enumerate() {
+            let (resolver, name) = (resolver.clone(), name.clone());
+            running.spawn(async move {
+                let answer = resolver.lookup_ip(name).await;
+                let all = answer.map(|all| all.iter().take(MAX_ADDRESSES).collect());
+                (family, all.unwrap_or_default())
+            });
+        }
+        Ok(Lookup {
+            dialer: self,
+            running,
+            ready: Default::default(),
+            turn: 0,
+            patience: None,
+            exists: false,
+        })
+    }
+}
+
+fn resolver(dns: &[IpAddr], family: LookupIpStrategy) -> Result<Arc<TokioResolver>, String> {
+    let provider = TokioRuntimeProvider::default();
+    let mut builder = if dns.is_empty() {
+        TokioResolver::builder(provider)
+            .map_err(|e| format!("cannot read /etc/resolv.conf: {e}"))?
+    } else {
+        let servers = dns.iter().map(|ip| NameServerConfig::udp_and_tcp(*ip));
+        let config = ResolverConfig::from_name_servers(servers.collect());
+        TokioResolver::builder_with_config(config, provider)
+    };
+    builder.options_mut().ip_strategy = family;
+    let resolver = builder.build();
+    Ok(Arc::new(
+        resolver.map_err(|e| format!("cannot set up DNS: {e}"))?,
+    ))
+}
+
+/// 一个域名的解析。两族地址分开查，这样一族没有回应时不耽误另一族
+struct Lookup<'a> {
+    dialer: &'a Dialer,
+    running: JoinSet<(usize, Vec<IpAddr>)>,
+    /// 允许访问、还没取走的地址，下标 0 是首选的一族
+    ready: [VecDeque<IpAddr>; 2],
+    /// 下一个该取哪一族。两族交替，一族不通时第二次尝试就换到另一族
+    turn: usize,
+    /// 第一族有结果后，等另一族等到这时
+    patience: Option<Instant>,
+    /// 域名有地址，不管允不允许访问
+    exists: bool,
+}
+
+impl Lookup<'_> {
+    /// 下一个该试的地址；`None` 表示没有了。中途取消不会丢地址
+    async fn next(&mut self) -> Option<IpAddr> {
+        loop {
+            if let Some(ip) = self.ready[self.turn].pop_front() {
+                self.turn ^= 1;
+                return Some(ip);
+            }
+            let done = self.running.is_empty();
+            let other = &mut self.ready[self.turn ^ 1];
+            if done || self.patience.is_some_and(|until| until <= Instant::now()) {
+                if let Some(ip) = other.pop_front() {
+                    return Some(ip);
+                }
+                if done {
+                    return None;
+                }
+            }
+            let patience = self.patience.filter(|_| !other.is_empty());
+            tokio::select! {
+                Some(done) = self.running.join_next() => {
+                    if let Ok((family, all)) = done {
+                        self.add(family, all);
+                    }
+                }
+                () = sleep_until(patience.unwrap_or_else(Instant::now)), if patience.is_some() => {}
+            }
+        }
+    }
+
+    fn add(&mut self, family: usize, all: Vec<IpAddr>) {
+        self.patience
+            .get_or_insert_with(|| Instant::now() + RESOLUTION_DELAY);
+        self.exists |= !all.is_empty();
+        let all = all.into_iter().map(|ip| ip.to_canonical());
+        self.ready[family].extend(all.filter(|ip| self.dialer.allows(*ip)));
+    }
+
+    /// 一个能试的地址都没有时，是什么原因
+    fn failure(&self) -> DialError {
+        if self.exists {
+            DialError::FORBIDDEN
+        } else {
+            DialError::DNS
         }
     }
 }
@@ -209,6 +306,10 @@ fn is_private(ip: IpAddr) -> bool {
                 || ip.is_multicast()
                 || ip.is_unique_local()
                 || ip.is_unicast_link_local()
+                // 已废弃的站内地址
+                || head[0] & 0xffc0 == 0xfec0
+                // 只供内部使用的 NAT64 前缀（RFC 8215）
+                || head[..3] == [0x64, 0xff9b, 1]
                 // NAT64 与 6to4 里嵌着 IPv4 地址
                 || (head[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && is_private_v4(embedded(ip, 12)))
                 || (head[0] == 0x2002 && is_private_v4(embedded(ip, 2)))
@@ -225,6 +326,8 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
         || ip.is_link_local()
         || ip.is_multicast()
         || (a == 100 && b & 0xc0 == 64)
+        || (a == 198 && b & 0xfe == 18)
+        || ip.octets()[..3] == [192, 0, 0]
 }
 
 fn embedded(ip: Ipv6Addr, at: usize) -> Ipv4Addr {
@@ -232,16 +335,71 @@ fn embedded(ip: Ipv6Addr, at: usize) -> Ipv4Addr {
     Ipv4Addr::new(all[at], all[at + 1], all[at + 2], all[at + 3])
 }
 
-/// 是不是本机自己的地址，公网地址也算：从本机访问它会绕过防火墙。
-/// 去本机地址时内核选的源地址就是它自己，问一下即可，不发包
-fn is_this_machine(ip: IpAddr) -> bool {
-    let address = SocketAddr::new(ip, 9);
-    let ask = || {
-        let socket = Socket::new(Domain::for_address(address), Type::DGRAM, None)?;
-        socket.connect(&address.into())?;
-        socket.local_addr()
+fn has_route(address: SocketAddr) -> bool {
+    let any: IpAddr = if address.is_ipv4() {
+        Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        Ipv6Addr::UNSPECIFIED.into()
     };
-    ask().is_ok_and(|local| local.as_socket().is_some_and(|local| local.ip() == ip))
+    // UDP 的 connect 只查路由，不发包
+    std::net::UdpSocket::bind((any, 0)).is_ok_and(|socket| socket.connect(address).is_ok())
+}
+
+/// 向内核查路由，用来认出本机自己的地址。公网地址也要认：从本机访问它会绕过防火墙。
+/// 只看网卡上的地址不够，整段路由到本机的地址不会列在那里
+struct Routes(Socket);
+
+impl Routes {
+    fn open() -> io::Result<Self> {
+        const AF_NETLINK: i32 = 16;
+        const NETLINK_ROUTE: i32 = 0;
+        Socket::new(
+            Domain::from(AF_NETLINK),
+            Type::RAW.nonblocking(),
+            Some(Protocol::from(NETLINK_ROUTE)),
+        )
+        .map(Self)
+    }
+
+    /// 发往 `ip` 的包会不会离开本机。格式见 rtnetlink(7)
+    fn leads_out(&self, ip: IpAddr) -> io::Result<bool> {
+        const RTM_NEWROUTE: u16 = 24;
+        const RTM_GETROUTE: u16 = 26;
+        const NLM_F_REQUEST: u16 = 1;
+        const RTA_DST: u16 = 1;
+        const RTN_UNICAST: u8 = 1;
+        const UNREACHABLE: [i32; 2] = [-101, -113];
+
+        let (family, address) = match ip {
+            IpAddr::V4(ip) => (2, ip.octets().to_vec()),
+            IpAddr::V6(ip) => (10, ip.octets().to_vec()),
+        };
+        let attribute = 4 + address.len();
+        let mut request = Vec::new();
+        request.extend((28 + attribute as u32).to_ne_bytes());
+        request.extend(RTM_GETROUTE.to_ne_bytes());
+        request.extend(NLM_F_REQUEST.to_ne_bytes());
+        request.extend([0; 8]);
+        request.extend([family, address.len() as u8 * 8]);
+        request.extend([0; 10]);
+        request.extend((attribute as u16).to_ne_bytes());
+        request.extend(RTA_DST.to_ne_bytes());
+        request.extend(address);
+        self.0.send(&request)?;
+
+        // 内核在 send 里就答好了，不会等
+        let mut answer = [0; 1024];
+        let len = (&self.0).read(&mut answer)?;
+        if len < 24 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        if u16::from_ne_bytes([answer[4], answer[5]]) == RTM_NEWROUTE {
+            return Ok(answer[23] == RTN_UNICAST);
+        }
+        // 去不了的地址放过去，让连接时报出真正的原因
+        let [a, b, c, d] = [16, 17, 18, 19].map(|i| answer[i]);
+        Ok(UNREACHABLE.contains(&i32::from_ne_bytes([a, b, c, d])))
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +430,11 @@ mod tests {
             "::ffff:10.0.0.1",
             "64:ff9b::7f00:1",
             "2002:7f00:1::",
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.192",
+            "64:ff9b:1::7f00:1",
+            "fec0::1",
         ] {
             assert!(is_private(ip(text)), "{text}");
         }
@@ -283,6 +446,8 @@ mod tests {
             "::ffff:8.8.8.8",
             "64:ff9b::808:808",
             "2002:808:808::",
+            "198.20.0.1",
+            "192.0.1.1",
         ] {
             assert!(!is_private(ip(text)), "{text}");
         }
@@ -290,21 +455,55 @@ mod tests {
 
     #[test]
     fn recognises_this_machine() {
-        assert!(is_this_machine(ip("127.0.0.1")));
-        assert!(!is_this_machine(ip("192.0.2.1")));
+        let routes = Routes::open().unwrap();
+        for text in ["127.0.0.1", "127.1.2.3", "::1"] {
+            assert!(!routes.leads_out(ip(text)).unwrap(), "{text}");
+        }
+        assert!(routes.leads_out(ip("192.0.2.1")).unwrap());
     }
 
-    #[test]
-    fn alternates_families() {
-        let found = || ["1.0.0.1", "1.0.0.2", "1.0.0.3", "2::1"].map(ip).to_vec();
-        let order = |families| alternate(found(), families).collect::<Vec<_>>();
-        assert_eq!(
-            order(Families::PreferIpv6),
-            ["2::1", "1.0.0.1", "1.0.0.2", "1.0.0.3"].map(ip)
+    fn dialer(families: &str) -> Dialer {
+        let config = format!(
+            "[snell-server]\nlisten = 0.0.0.0:1\npsk = 0123456789ab\n\
+             dns = 127.0.0.1\ndns-ip-preference = {families}\nallow-private = true"
         );
-        assert_eq!(
-            order(Families::PreferIpv4),
-            ["1.0.0.1", "2::1", "1.0.0.2", "1.0.0.3"].map(ip)
-        );
+        Dialer::new(&Config::parse(&config).unwrap_or_else(|e| panic!("{e}"))).unwrap()
+    }
+
+    /// 两族各自的结果，以及多久之后得到
+    async fn order(answers: [(u64, &[&str]); 2]) -> (Vec<IpAddr>, Duration) {
+        let dialer = dialer("prefer-ipv6");
+        let mut found = dialer.look_up("unused.test").unwrap();
+        found.running = JoinSet::new();
+        for (family, (millis, all)) in answers.into_iter().enumerate() {
+            let all = all.iter().map(|text| ip(text)).collect();
+            found.running.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+                (family, all)
+            });
+        }
+        let start = Instant::now();
+        let mut order = Vec::from_iter(found.next().await);
+        let first = start.elapsed();
+        while let Some(ip) = found.next().await {
+            order.push(ip);
+        }
+        (order, first)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternates_families_without_waiting_for_a_slow_one() {
+        let millis = Duration::from_millis;
+        let four: &[&str] = &["1.0.0.1", "1.0.0.2", "1.0.0.3"];
+        // 几乎同时有结果：首选的一族在前，两族交替
+        let (all, first) = order([(20, &["2::1"]), (0, four)]).await;
+        assert_eq!(all, ["2::1", "1.0.0.1", "1.0.0.2", "1.0.0.3"].map(ip));
+        assert!(first < millis(30));
+        // 首选的一族迟迟没有回应：不等它，但它的结果后来仍然用得上
+        let (all, first) = order([(9000, &["2::1"]), (10, four)]).await;
+        assert_eq!(all, ["1.0.0.1", "1.0.0.2", "1.0.0.3", "2::1"].map(ip));
+        assert!(first < millis(70));
+        let (all, _) = order([(0, &[]), (0, &[])]).await;
+        assert!(all.is_empty());
     }
 }
