@@ -1,5 +1,5 @@
 /target/
-/fuzz/target/
-/fuzz/corpus/
-/fuzz/artifacts/
-*.local.conf
+# 配置里有密钥
+*.conf
+# 官方程序是闭源的，不能进仓库
+snell-server*

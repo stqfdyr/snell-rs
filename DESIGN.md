@@ -133,5 +133,5 @@ Reasons to change the code: a promise is broken, the user hits a problem, the
 user wants a feature, or a dependency or the toolchain has a security problem.
 
 Before a change is done, `tests/run.sh <official snell-server>` passes. For
-changes on the data path, compare CPU cycles per byte with the benchmark in
-`/opt/snell/lab`.
+changes on the data path, compare CPU cycles per byte with the official server
+on the lab machine; that benchmark is not part of this repository.

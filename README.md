@@ -1,74 +1,54 @@
 # snell-rs
 
-A Snell v6 server for Linux. It speaks the same wire format as the official
-snell-server 6.0.0, so Surge and sing-box connect to it unchanged.
+A Snell v6 server for Linux, wire compatible with the official snell-server
+6.0.0: TCP with connection reuse and Fast Open, and UDP. Only `mode = default`
+is supported. Tested with sing-box; not yet with Surge.
 
-- TCP with connection reuse and Fast Open, and UDP
-- Refuses replayed traffic, also after a restart
-- Keeps clients away from this machine and private networks unless told otherwise
-- Uses less CPU and memory than the official server
+[DESIGN.md](DESIGN.md) lists the differences from the official server and the
+known limits.
 
-It supports `mode = default` only. [DESIGN.md](DESIGN.md) lists every
-difference from the official server, and the known limits.
+## Install
 
-## Build
+One static binary for any x86-64 Linux, Alpine included:
 
 ```sh
-cargo build --release --target x86_64-unknown-linux-musl
+curl -fL https://github.com/stqfdyr/snell-rs/releases/latest/download/snell-rs-x86_64-linux-musl.tar.gz | tar xz
+install snell-rs-x86_64-linux-musl/snell-rs /usr/local/bin/
 ```
 
-The result is one static binary that runs on any x86-64 Linux, glibc or musl.
+The archive also has a systemd unit, `snell-rs.service`. By hand:
+
+```sh
+mkdir -p /var/lib/snell-rs   # replay records, at most 4 MB
+STATE_DIRECTORY=/var/lib/snell-rs snell-rs -c /etc/snell-rs/snell.conf
+```
 
 ## Configure
 
-`/etc/snell-rs/snell.conf`, readable by root only:
+An official `snell.conf` works as it is, unless it uses an option missing here:
+the server then refuses to start. Keep the file readable by root only.
 
 ```ini
 [snell-server]
 listen = 0.0.0.0:7000, [::]:7000
-psk = <12 to 255 bytes>
+psk = <12 to 255 bytes, for example from: openssl rand -hex 16>
 ```
 
-| Option | Default | |
+| Optional | Default | |
 |---|---|---|
-| `listen` | required | One or more `address:port`, separated by commas |
-| `psk` | required | `openssl rand -hex 16` makes a good one |
-| `mode` | `default` | No other value is accepted |
-| `dns` | `/etc/resolv.conf` | Resolver IP addresses, separated by commas |
-| `dns-ip-preference` | `default` | `prefer-ipv4`, `prefer-ipv6`, `ipv4-only` or `ipv6-only`; `default` prefers IPv6. `ipv-preference` is the same option |
-| `ipv6` | `true` | `false` connects to IPv4 targets only |
-| `allow-private` | `false` | `true` lets clients reach this machine and private networks. Not an official option |
+| `dns` | `/etc/resolv.conf` | Resolver addresses, separated by commas |
+| `dns-ip-preference` | `default` | `prefer-ipv4`, `prefer-ipv6`, `ipv4-only`, `ipv6-only` |
+| `ipv6` | `true` | `false`: IPv4 targets only |
+| `allow-private` | `false` | `true`: clients may reach this machine and private networks |
 
-The server refuses to start on an option it does not support.
+Fast Open also needs `sysctl net.ipv4.tcp_fastopen=3`.
 
-## Run
-
-With systemd, use [dist/snell-rs.service](dist/snell-rs.service). By hand:
+## Build and test
 
 ```sh
-STATE_DIRECTORY=/var/lib/snell-rs snell-rs -c snell.conf
+cargo build --release --target x86_64-unknown-linux-musl
+tests/run.sh [path to the official snell-server]   # as root
 ```
-
-TCP Fast Open saves clients that use it one round trip per new connection. The
-kernel allows it for outgoing connections only, until told otherwise:
-
-```sh
-echo 'net.ipv4.tcp_fastopen = 3' > /etc/sysctl.d/90-tcp-fastopen.conf
-sysctl --system
-```
-
-Replay records are kept in `STATE_DIRECTORY`, at most 4 MB. `-v` logs why each
-failed connection ended. To change the configuration, restart the server.
-
-## Test
-
-```sh
-tests/run.sh [path to the official snell-server]
-```
-
-With the path, the tests that both servers must pass also run against the
-official one. The DNS tests listen on port 53 of a loopback address and need
-root.
 
 ## License
 
