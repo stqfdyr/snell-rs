@@ -1,7 +1,7 @@
 //! 从客户端收记录。
 
 use crate::{
-    buffer::{Buffer, READ_SIZE},
+    buffer::{Buffer, READ_SIZE, take_turns},
     proto::{self, Decoder, Event},
 };
 use std::{
@@ -55,7 +55,7 @@ impl<'a> Inbound<'a> {
 
     /// 收一次，返回收到多少；0 表示对端关闭
     pub async fn fill(&mut self) -> io::Result<usize> {
-        poll_fn(|cx| {
+        let len = poll_fn(|cx| {
             self.unpark();
             self.data.discard(self.at);
             self.at = 0;
@@ -68,9 +68,11 @@ impl<'a> Inbound<'a> {
             }
             ready!(result)?;
             self.data.grow(len);
-            Poll::Ready(Ok(len))
+            Poll::Ready(io::Result::Ok(len))
         })
-        .await
+        .await?;
+        take_turns(len).await;
+        Ok(len)
     }
 
     /// 对端关闭时，最后一条记录是否没有收全

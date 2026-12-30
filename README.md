@@ -3,7 +3,7 @@
 A Snell v6 server for Linux. It speaks the same wire format as the official
 snell-server 6.0.0, so Surge and sing-box connect to it unchanged.
 
-- TCP with connection reuse, and UDP
+- TCP with connection reuse and Fast Open, and UDP
 - Refuses replayed traffic, also after a restart
 - Keeps clients away from this machine and private networks unless told otherwise
 - Uses less CPU and memory than the official server
@@ -47,6 +47,14 @@ With systemd, use [dist/snell-rs.service](dist/snell-rs.service). By hand:
 
 ```sh
 STATE_DIRECTORY=/var/lib/snell-rs snell-rs -c snell.conf
+```
+
+TCP Fast Open saves clients that use it one round trip per new connection. The
+kernel allows it for outgoing connections only, until told otherwise:
+
+```sh
+echo 'net.ipv4.tcp_fastopen = 3' > /etc/sysctl.d/90-tcp-fastopen.conf
+sysctl --system
 ```
 
 Replay records are kept in `STATE_DIRECTORY`, at most 4 MB. `-v` logs why each

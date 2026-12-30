@@ -5,12 +5,21 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-/// 一次最多收这么多
-pub const READ_SIZE: usize = 256 << 10;
+/// 一次最多收这么多。再大只在几 Gbit/s 以上省 CPU，却让一条满速的连接占住线程更久、
+/// 对方收得慢时压着更多内存
+pub const READ_SIZE: usize = 64 << 10;
 /// 收满一次的明文加上记录头、填充和标签，一般够用；不够会自动加长
 const CAPACITY: usize = READ_SIZE + READ_SIZE / 2;
 /// 每线程留着备用的缓冲个数
 const KEEP: usize = 8;
+
+/// 刚搬完 `len` 字节。搬得多说明后面还有，先让别的连接走一轮：
+/// tokio 自己要等 128 次收发才换人，满速时那是几十毫秒
+pub async fn take_turns(len: usize) {
+    if len >= READ_SIZE / 2 {
+        tokio::task::yield_now().await;
+    }
+}
 
 thread_local! {
     static POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };

@@ -27,7 +27,8 @@ impl Config {
         let (mut families, mut ipv6, mut allow_private) = (None, true, false);
         let mut in_section = false;
         for (number, line) in text.lines().enumerate() {
-            let line = line.trim();
+            // 与官方一致：前面有空格的分号起是注释
+            let line = line.split(" ;").next().unwrap_or_default().trim();
             if line.is_empty() || line.starts_with(['#', ';']) {
                 continue;
             }
@@ -128,6 +129,19 @@ mod tests {
         assert_eq!(config.dns.len(), 2);
         assert_eq!(config.families, Families::PreferIpv4);
         assert!(config.allow_private);
+    }
+
+    /// 官方只认前面有空格的分号，井号和紧挨着的分号都算内容
+    #[test]
+    fn strips_comments_like_the_official_server() {
+        for (line, want) in [
+            ("psk = 0123456789ab ; note", &b"0123456789ab"[..]),
+            ("psk = 0123456789ab;note", b"0123456789ab;note"),
+            ("psk = 0123456789ab # note", b"0123456789ab # note"),
+        ] {
+            let config = parse(line).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(config.psk, want);
+        }
     }
 
     #[test]

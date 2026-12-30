@@ -932,6 +932,7 @@ dependencies = [
  "argon2",
  "blake2",
  "hickory-resolver",
+ "libc",
  "once_cell",
  "ring",
  "rustix",

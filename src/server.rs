@@ -15,6 +15,7 @@ use socket2::{Domain, Socket, Type};
 use std::{
     io::{self, ErrorKind},
     net::SocketAddr,
+    os::fd::AsRawFd,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -25,6 +26,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// 首包随 SYN 到达、握手还没完成的连接最多这么多，超出的照常握手。官方是 5，
+/// 打开一个网页就会同时新建几十条，不够用
+const FAST_OPEN_QUEUE: libc::c_int = 256;
 /// 认证的时限，单位毫秒，每条连接随机取一个。认证失败也等到这时才断，
 /// 从外面就分不出服务端是在等数据还是已经认定你没有密钥
 const HANDSHAKE_MILLIS: (u64, u64) = (10_000, 30_000);
@@ -108,7 +112,23 @@ fn listen(address: SocketAddr, only_v6: bool) -> io::Result<TcpListener> {
     socket.bind(&address.into())?;
     // 队列满了内核会丢掉请求，对方一秒后才重试；4096 是内核默认允许的上限
     socket.listen(4096)?;
+    enable_fast_open(&socket);
     TcpListener::from_std(socket.into())
+}
+
+/// 客户端的首包可以随 SYN 一起到，少等一个来回。开不了也不影响使用，所以不管结果
+#[allow(unsafe_code)]
+fn enable_fast_open(socket: &Socket) {
+    // SAFETY: 描述符在调用期间有效，指针与长度说的是同一个整数
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN,
+            std::ptr::from_ref(&FAST_OPEN_QUEUE).cast(),
+            size_of_val(&FAST_OPEN_QUEUE) as libc::socklen_t,
+        );
+    }
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {

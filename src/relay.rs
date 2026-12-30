@@ -1,7 +1,7 @@
 //! 在客户端与目标之间搬数据。
 
 use crate::{
-    buffer::{Buffer, READ_SIZE},
+    buffer::{Buffer, READ_SIZE, take_turns},
     dial::DialError,
     inbound::Inbound,
     proto::{Encoder, Event, Plan, Profile, REPLY_TUNNEL, SALT_LEN, error_reply},
@@ -69,7 +69,9 @@ impl<'a> Outbound<'a> {
     }
 
     pub async fn write(&mut self, encoded: &[u8]) -> io::Result<()> {
-        self.stream.write_all(encoded).await
+        self.stream.write_all(encoded).await?;
+        take_turns(encoded.len()).await;
+        Ok(())
     }
 
     pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {

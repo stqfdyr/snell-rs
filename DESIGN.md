@@ -12,7 +12,8 @@ Code exists to keep one of these promises or because the user asked for it.
    learns nothing from probing it.
 3. Clients that work with the official server work here, with the same
    configuration file.
-4. CPU, latency and memory are no worse than the official server's.
+4. Nothing a user can feel is worse than on the official server: latency,
+   speed, connection reuse, TCP Fast Open, CPU and memory.
 
 Not planned: routing rules, hot reload, a control interface, statistics,
 multiple users, older protocol versions, other v6 modes.
@@ -31,7 +32,8 @@ multiple users, older protocol versions, other v6 modes.
 | `udp` | UDP sessions |
 | `server` | Listens, authenticates, dispatches requests |
 
-`unsafe` is forbidden. Panics unwind, so a bug in one connection ends that
+`unsafe` is denied, except for the one call that turns on TCP Fast Open, which
+no safe wrapper offers. Panics unwind, so a bug in one connection ends that
 connection only.
 
 ## Behaviour that differs from the official server
@@ -53,12 +55,16 @@ must do, `tests/server/better.rs` covers this table.
 | Slow client on command 1, target done | Drops what the client has not read yet | Waits up to 5 min for the client to finish |
 | Target does not answer | Fails after 135 s | Fails after 10 s |
 | Targets on this machine or a private network | Allowed | Refused unless `allow-private = true`; includes every address routed to this machine, public ones too, since reaching them from inside bypasses the firewall |
+| TCP Fast Open | At most 5 connections in that state at once | 256: a web page opens dozens together |
+| Idle connection, dead peer | Noticed after about 70 s; an outage of 10 s can also end it | About 4 min, so short outages are survived |
+| UDP request with more data in the same record | Closed | The extra data is ignored; no client sends any |
 | Reused connection waiting for a request | Closed after 180 s | 300 s, longer than clients keep it, so they never pick one that is closing |
 | One side finished, the other silent | Kept for over 20 min | Closed after an hour |
 | UDP session without packets | Kept for over 20 min | Closed after 5 min |
 
 A tunnel that is open on both sides is never closed for being idle. TCP
-keepalive notices a dead peer after about 5 minutes, or the kernel's
+keepalive probes after a minute of silence, like the official server, and
+notices a dead peer after about 4 minutes, or the kernel's
 retransmission limit after about 15 when data was on its way.
 
 ## Decisions worth remembering
@@ -76,6 +82,14 @@ Numbers are from the lab machine, one core, without VAES.
   runs on Alpine too.
 - **One thread.** One core carries several Gbit/s, far more than the links this
   is meant for.
+- **Reads of at most 64 KB.** Compared with 256 KB: 4 % less CPU at 450 Mbit/s,
+  7 to 10 % more above several Gbit/s, and two thirds of the peak memory.
+- **A busy connection yields after every large batch.** Without this, four
+  unlimited downloads made every other connection wait 60 ms, against 3 ms on
+  the official server; now it is 0.3 ms, at no measurable CPU cost. The same
+  holds for floods from people without the key, over TCP and UDP.
+- **Names are looked up as they are.** Real sites use names that are not valid
+  host names, such as `a_b.example.com`.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.
 

@@ -169,7 +169,7 @@ async fn dns() -> String {
             let (code, second) = match &first_label[..] {
                 b"dual" => (0, v6("::1")),
                 b"far" => (0, v6("2001:db8:dead::1")),
-                b"four" => (0, None),
+                b"four" | b"under_score" | b"-dash" => (0, None),
                 b"mute" if is_ipv6 => continue,
                 b"mute" => (0, None),
                 b"flaky" => {

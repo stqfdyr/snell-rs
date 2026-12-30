@@ -1,6 +1,7 @@
 //! 官方服务端也必须通过的行为。
 
 use super::*;
+use socket2::{Domain, Socket, Type};
 
 /// 先后两个请求共用一条连接
 #[tokio::test]
@@ -132,6 +133,45 @@ async fn resolves_names_and_honours_ip_preference() {
         });
         assert_eq!(accepted.await.unwrap(), want, "{preference}");
     }
+}
+
+/// 不合主机名规则、但确实有人在用的域名，如带下划线的
+#[tokio::test]
+async fn resolves_unusual_names() {
+    let (server, origin) = (server_with(&dns().await).await, Origin::new().await);
+    for host in ["under_score.test", "-dash.test", "four.test."] {
+        let mut client = server.connect().await;
+        client.send(&connect(5, host, origin.port)).await;
+        origin.accept().await;
+    }
+}
+
+/// 首包随 SYN 一起到，客户端少等一个来回
+#[tokio::test]
+#[ignore = "needs the network namespace set up by tests/run.sh"]
+async fn accepts_fast_open() {
+    const MSG_FASTOPEN: i32 = 0x2000_0000;
+    // 内核统计：收下过几条带数据的 SYN
+    let count = || {
+        let text = std::fs::read_to_string("/proc/net/netstat").unwrap();
+        let mut rows = text.lines().filter(|line| line.starts_with("TcpExt:"));
+        let (names, values) = (rows.next().unwrap(), rows.next().unwrap());
+        let mut both = names.split(' ').zip(values.split(' '));
+        let found = both.find(|(name, _)| *name == "TCPFastOpenPassive");
+        found.unwrap().1.parse::<u32>().unwrap()
+    };
+    let (server, origin) = (server().await, Origin::new().await);
+    let before = count();
+    // 第一条连接只能拿到 cookie，第二条起才用得上
+    for _ in 0..2 {
+        let flight = server.connect().await.encode(&origin.request(5, b"early"));
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket
+            .send_to_with_flags(&flight, &server.addr.into(), MSG_FASTOPEN)
+            .unwrap();
+        assert_eq!(read(&mut origin.accept().await, 5).await, b"early");
+    }
+    assert_eq!(count(), before + 1);
 }
 
 /// 应答心跳

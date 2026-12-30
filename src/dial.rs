@@ -175,9 +175,10 @@ impl Dialer {
     }
 
     fn look_up(&self, name: &str) -> Result<Lookup<'_>, DialError> {
-        let mut name = Name::from_utf8(name).map_err(|_| DialError::DNS)?;
-        // 客户端给的都是完整域名，不套用 resolv.conf 里的 search
-        name.set_fqdn(true);
+        // 照原样去查。按主机名规则检查会拒掉真实在用的域名，如中间带下划线的。
+        // 这样得到的是完整域名，不会套用 resolv.conf 里的 search
+        let labels = name.strip_suffix('.').unwrap_or(name).split('.');
+        let name = Name::from_labels(labels.map(str::as_bytes)).map_err(|_| DialError::DNS)?;
         let mut running = JoinSet::new();
         for (family, resolver) in self.resolvers.iter().enumerate() {
             let (resolver, name) = (resolver.clone(), name.clone());
@@ -283,13 +284,14 @@ async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// 客户端与目标两侧的连接都这样设置。对端悄悄消失时，靠保活发现
+/// 客户端与目标两侧的连接都这样设置。对端悄悄消失时，靠保活发现；
+/// 空闲一分钟就探测，与官方一致，免得途中的 NAT 忘掉这条连接
 pub fn tune<S: AsFd>(stream: &S) -> io::Result<()> {
     let minute = Duration::from_secs(60);
     let socket = SockRef::from(stream);
     socket.set_tcp_nodelay(true)?;
     let keepalive = TcpKeepalive::new()
-        .with_time(minute * 2)
+        .with_time(minute)
         .with_interval(minute)
         .with_retries(3);
     socket.set_tcp_keepalive(&keepalive)
