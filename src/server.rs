@@ -1,0 +1,236 @@
+//! 监听、认证、按请求分派。
+
+use crate::{
+    config::Config,
+    dial::{Dialer, tune},
+    handshake::{Salts, Waiting},
+    inbound::Inbound,
+    proto::{Decoder, Event, Profile, REPLY_PONG, Request, error_reply},
+    relay::{Outbound, Stop, relay},
+    udp,
+};
+use rustix::process::{Resource, getrlimit, setrlimit};
+use socket2::{Domain, Socket, Type};
+use std::{
+    io::{self, ErrorKind},
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
+
+/// 认证的时限，单位毫秒，每条连接随机取一个。认证失败也等到这时才断，
+/// 从外面就分不出服务端是在等数据还是已经认定你没有密钥
+const HANDSHAKE_MILLIS: (u64, u64) = (10_000, 30_000);
+/// 同时等待认证的连接数上限
+const MAX_WAITING: usize = 4096;
+/// 复用连接等下一个请求的时限。要比客户端留着连接的时间（约 180 秒）长，
+/// 否则客户端可能正好用上一条刚被我们关掉的连接
+const REUSE_IDLE: Duration = Duration::from_secs(300);
+/// 关闭前等客户端收完的时限
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+struct Shared {
+    profile: Arc<Profile>,
+    dialer: Arc<Dialer>,
+    salts: Mutex<Salts>,
+    waiting: Waiting,
+    verbose: bool,
+}
+
+/// 运行服务。只有启动失败才返回
+pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<(), String> {
+    let salts = match state {
+        Some(directory) => Salts::stored_in(directory)
+            .map_err(|e| format!("cannot use replay records in {}: {e}", directory.display()))?,
+        None => {
+            eprintln!("no state directory, replay records will be lost on restart");
+            Salts::in_memory()
+        }
+    };
+    let shared = Arc::new(Shared {
+        profile: Arc::new(Profile::new(&config.psk)),
+        dialer: Arc::new(Dialer::new(&config)?),
+        salts: Mutex::new(salts),
+        waiting: Waiting::new(MAX_WAITING),
+        verbose,
+    });
+    raise_file_limit();
+    let mut listeners = Vec::new();
+    for &address in &config.listen {
+        // [::] 平时也收 IPv4；同一端口另外写了 IPv4 地址时就只收 IPv6，否则两者冲突
+        let separate = config
+            .listen
+            .iter()
+            .any(|a| a.is_ipv4() && a.port() == address.port());
+        listeners.push(
+            listen(address, separate).map_err(|e| format!("cannot listen on {address}: {e}"))?,
+        );
+        eprintln!("listening on {address}");
+    }
+    for listener in listeners {
+        tokio::spawn(accept(listener, shared.clone()));
+    }
+    std::future::pending().await
+}
+
+/// 每条连接要占两个描述符，默认的软上限 1024 不够用
+fn raise_file_limit() {
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = limit.maximum;
+    let _ = setrlimit(Resource::Nofile, limit);
+}
+
+fn listen(address: SocketAddr, only_v6: bool) -> io::Result<TcpListener> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM.nonblocking(),
+        None,
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(only_v6)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
+async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve(stream, &shared).await
+                        && shared.verbose
+                    {
+                        eprintln!("[{peer}] {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                // 多半是描述符用完了；等一等，别空转
+                eprintln!("cannot accept a connection: {e}");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
+    tune(&stream)?;
+    let (reader, writer) = stream.split();
+    let mut inbound = Inbound::new(reader, Decoder::new(shared.profile.clone()));
+    let mut outbound = Outbound::new(writer, shared.profile.clone());
+    let first = first_request(&mut inbound, shared).await?;
+    let result = requests(first, &mut inbound, &mut outbound, shared).await;
+
+    // 直接关闭时如果还有没读的数据，内核会发 RST，客户端可能因此丢掉最后收到的内容
+    outbound.close().await;
+    let _ = timeout(CLOSE_WAIT, inbound.discard()).await;
+    result
+}
+
+/// 等第一个请求。凡是不能证明自己有密钥的，表现都一样：不回应，到时限断开
+async fn first_request(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result<Vec<u8>> {
+    let mut place = shared.waiting.enter();
+    let authenticate = async {
+        let result = inbound.next().await;
+        let salt = inbound.decoder.salt().copied();
+        let error = match (result, salt) {
+            (Ok(None), _) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "closed before authenticating",
+                ));
+            }
+            (Ok(Some(Event::Data(range))), Some(salt)) => {
+                let record = inbound.bytes(range);
+                if !shared
+                    .salts
+                    .lock()
+                    .expect("no panic while locked")
+                    .insert(&salt)
+                {
+                    "replayed connection".into()
+                } else if Request::parse(record).is_none() {
+                    // 把服务端发出的数据原样发回来，也能走到这里
+                    "malformed request".into()
+                } else {
+                    return Ok(record.to_vec());
+                }
+            }
+            (Ok(Some(_)), _) => "malformed request".into(),
+            (Err(e), _) if e.kind() == ErrorKind::InvalidData => {
+                format!("authentication failed: {e}")
+            }
+            (Err(e), _) => return Err(e),
+        };
+        inbound.discard().await?;
+        Err(io::Error::new(ErrorKind::PermissionDenied, error))
+    };
+    tokio::select! {
+        result = authenticate => result,
+        () = place.evicted() => Err(io::Error::other("evicted: too many unauthenticated connections")),
+        () = sleep(handshake_limit()) => Err(io::Error::new(ErrorKind::TimedOut, "did not authenticate in time")),
+    }
+}
+
+fn handshake_limit() -> Duration {
+    let mut raw = [0; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw)
+        .expect("kernel randomness is always available");
+    let (min, max) = HANDSHAKE_MILLIS;
+    Duration::from_millis(min + u64::from_le_bytes(raw) % (max - min))
+}
+
+async fn requests(
+    mut record: Vec<u8>,
+    inbound: &mut Inbound<'_>,
+    outbound: &mut Outbound<'_>,
+    shared: &Shared,
+) -> io::Result<()> {
+    loop {
+        match Request::parse(&record) {
+            None => return Err(io::Error::new(ErrorKind::InvalidData, "malformed request")),
+            Some(Request::Ping) => return outbound.send(&[REPLY_PONG]).await,
+            Some(Request::Udp) => return udp::serve(inbound, outbound, &shared.dialer).await,
+            Some(Request::Connect {
+                reuse,
+                target,
+                data,
+            }) => {
+                let early = data.to_vec();
+                record = Vec::new();
+                inbound.park();
+                let stream = match shared.dialer.connect(&target).await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        outbound.send(&error_reply(e.code, e.message)).await?;
+                        return Err(io::Error::other(format!(
+                            "cannot connect to {:?}:{}: {}",
+                            target.host, target.port, e.message
+                        )));
+                    }
+                };
+                match relay(inbound, outbound, stream, early, reuse).await {
+                    Ok(()) => {}
+                    Err(Stop::Done) => return Ok(()),
+                    Err(Stop::Failed(e)) => return Err(e),
+                }
+            }
+        }
+        let Ok(next) = timeout(REUSE_IDLE, inbound.next()).await else {
+            return Ok(());
+        };
+        let Some(Event::Data(range)) = next? else {
+            return Ok(());
+        };
+        record.extend_from_slice(inbound.bytes(range));
+    }
+}

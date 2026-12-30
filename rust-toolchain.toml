@@ -1,0 +1,3 @@
+# 与 /opt/snell/lab 的性能基线用同一个编译器
+[toolchain]
+channel = "1.100.1"
