@@ -91,8 +91,11 @@ async fn to_targets(
     // 同样的话只说一次：同一个地方往往会连着发很多包
     let mut told = HashSet::new();
     let mut failed = |target: &Target, why: &dyn Display| {
+        if told.len() >= MAX_KNOWN {
+            return;
+        }
         let line = format!("udp to {target} failed: {why}");
-        if told.len() < MAX_KNOWN && !told.contains(&line) {
+        if !told.contains(&line) {
             note(&line);
             told.insert(line);
         }

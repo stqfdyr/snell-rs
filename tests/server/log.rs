@@ -259,3 +259,84 @@ async fn reports_a_request_cut_in_half() {
     drop(client);
     server.logged(&["in the middle of a request"]).await;
 }
+
+/// 限额内，密钥不对只说密钥不对，不能归到“密钥是对的”
+#[tokio::test]
+async fn wrong_key_is_not_called_a_right_key() {
+    let server = verbose().await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    stream.write_all(&random::<2000>()).await.unwrap();
+    server
+        .logged(&["refused: wrong key or mode, or not a Snell client"])
+        .await;
+    assert!(!server.log().contains("though the key is right"));
+    drop(stream);
+}
+
+/// 日志管道满了，进程也要退得掉，不能卡在最后一条消息上
+#[tokio::test]
+async fn exits_when_nobody_reads_the_log() {
+    let (writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
+    writer.writable().await.unwrap();
+    while writer.try_write(&[b'x'; 4096]).is_ok() {}
+    let (status, directory) =
+        exits_before_listening(move |_| writer.into_blocking_fd().unwrap().into()).await;
+    assert!(!status.success());
+    drop(reader);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 追加写普通文件时不能丢掉 O_APPEND，从头覆盖原来的内容
+#[tokio::test]
+async fn keeps_an_appended_log_in_place() {
+    let (status, directory) = exits_before_listening(|directory| {
+        let path = directory.join("out");
+        std::fs::write(&path, b"earlier\n").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.into()
+    })
+    .await;
+    assert!(!status.success());
+    let text = std::fs::read_to_string(directory.join("out")).unwrap();
+    assert!(text.starts_with("earlier\n"), "{text}");
+    assert!(text.contains("cannot use replay records"), "{text}");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 让服务在设好日志之后、开始监听之前失败退出，返回结局和配置目录
+async fn exits_before_listening(
+    stderr: impl FnOnce(&std::path::Path) -> std::process::Stdio,
+) -> (std::process::ExitStatus, PathBuf) {
+    let directory = std::env::temp_dir().join(format!("snell-test-{:x?}", random::<8>()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = directory.join("snell.conf");
+    std::fs::write(
+        &config,
+        "[snell-server]\nlisten = 127.0.0.1:1\npsk = 0123456789abcdef\n",
+    )
+    .unwrap();
+    // 状态目录是个普通文件，重放记录用不了
+    let state = directory.join("not-a-directory");
+    std::fs::write(&state, b"x").unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_snell-rs"))
+        .arg("-c")
+        .arg(&config)
+        .env("STATE_DIRECTORY", &state)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr(&directory))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(status) => status.unwrap(),
+        Err(_) => {
+            let _ = child.kill().await;
+            panic!("the server did not exit");
+        }
+    };
+    (status, directory)
+}

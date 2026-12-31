@@ -101,7 +101,9 @@ Numbers are from the lab machine, one core, without VAES.
 - **Logging cannot hurt the service.** At most 60 lines a minute about requests, 60
   about UDP, 10 about connections that show the key and are refused, and 10 about
   the rest. When nobody reads the log, lines are lost, because waiting would stop
-  the only thread.
+  the only thread. Terminals, pipes and sockets are made non-blocking from the
+  start, so a full pipe cuts a line or a panic backtrace short instead of stopping
+  the process.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.
 

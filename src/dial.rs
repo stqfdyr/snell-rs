@@ -345,9 +345,11 @@ impl Lookup<'_> {
 
 /// 本机没有这一族网络时立刻得到的错误，不说明目标的问题
 fn is_local(error: &io::Error) -> bool {
-    use ErrorKind::{AddrNotAvailable, NetworkUnreachable};
-    matches!(error.kind(), AddrNotAvailable | NetworkUnreachable)
-        || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+    use ErrorKind::{AddrNotAvailable, NetworkDown, NetworkUnreachable};
+    matches!(
+        error.kind(),
+        AddrNotAvailable | NetworkDown | NetworkUnreachable
+    ) || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 
 async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
@@ -516,6 +518,25 @@ mod tests {
             "192.0.1.1",
         ] {
             assert!(!is_private(ip(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn local_errors_do_not_blame_the_target() {
+        for kind in [
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::NetworkDown,
+            ErrorKind::NetworkUnreachable,
+        ] {
+            assert!(is_local(&io::Error::from(kind)), "{kind:?}");
+        }
+        assert!(is_local(&io::Error::from_raw_os_error(libc::EAFNOSUPPORT)));
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::HostUnreachable,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(!is_local(&io::Error::from(kind)), "{kind:?}");
         }
     }
 
