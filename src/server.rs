@@ -5,7 +5,8 @@ use crate::{
     dial::{Dialer, tune},
     handshake::{Salts, Waiting},
     inbound::Inbound,
-    lock, log,
+    lock,
+    log::{Limited, log},
     proto::{Decoder, Event, Profile, REPLY_PONG, Request, error_reply},
     relay::{Outbound, Stop, relay},
     udp,
@@ -13,17 +14,19 @@ use crate::{
 use rustix::process::{Resource, getrlimit, setrlimit};
 use socket2::{Domain, Socket, Type};
 use std::{
+    fmt::Display,
     io::{self, ErrorKind},
     net::SocketAddr,
     os::fd::AsRawFd,
     path::Path,
+    pin::pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 /// 首包随 SYN 到达、握手还没完成的连接最多这么多，超出的照常握手。官方是 5，
@@ -40,6 +43,12 @@ const REUSE_IDLE: Duration = Duration::from_secs(300);
 /// 关闭前等客户端收完的时限。正常的客户端一收完就关；收得慢的客户端若还在发数据，
 /// 关早了内核会发 RST，没收完的就丢了
 const CLOSE_WAIT: Duration = Duration::from_secs(300);
+/// 连接目标超过这么久就写进日志。内核重发丢掉的 SYN 正好要等一秒，
+/// 所以到了一秒就说明途中丢了包，或者 DNS、目标没有及时回应
+const SLOW_CONNECT: Duration = Duration::from_secs(1);
+/// 每分钟最多写多少行。没有密钥的人单独算，扫描再多也挤不掉客户端的
+const CLIENT_LINES: u32 = 60;
+const STRANGER_LINES: u32 = 10;
 
 struct Shared {
     profile: Arc<Profile>,
@@ -47,10 +56,26 @@ struct Shared {
     salts: Mutex<Salts>,
     waiting: Waiting,
     verbose: bool,
+    clients: Limited,
+    /// 一个 UDP 会话就能有上千个目标，不能挤掉 TCP 的
+    datagrams: Limited,
+    /// 重放、密钥不对等，比只连一下就走的要紧，不能被后者挤掉
+    probes: Limited,
+    strangers: Limited,
+}
+
+impl Shared {
+    /// 与某条连接有关的都要加 -v 才写
+    fn note(&self, limited: &Limited, peer: SocketAddr, what: &dyn Display) {
+        if self.verbose {
+            limited.log(format_args!("[{peer}] {what}"));
+        }
+    }
 }
 
 /// 运行服务。只有启动失败或监听意外停止才返回
 pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<(), String> {
+    crate::log::prepare();
     let salts = match state {
         Some(directory) => Salts::stored_in(directory)
             .map_err(|e| format!("cannot use replay records in {}: {e}", directory.display()))?,
@@ -67,6 +92,10 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         salts: Mutex::new(salts),
         waiting: Waiting::new((raise_file_limit() / 4).min(MAX_WAITING) as usize),
         verbose,
+        clients: Limited::new("failed requests", CLIENT_LINES),
+        datagrams: Limited::new("UDP failures", CLIENT_LINES),
+        probes: Limited::new("wrong keys or replays", STRANGER_LINES),
+        strangers: Limited::new("connections without a key", STRANGER_LINES),
     });
     let mut listeners = Vec::new();
     for &address in &config.listen {
@@ -78,7 +107,10 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         listeners.push(
             listen(address, separate).map_err(|e| format!("cannot listen on {address}: {e}"))?,
         );
-        log(format_args!("listening on {address}"));
+        log(format_args!(
+            "snell-rs {} listening on {address}",
+            env!("CARGO_PKG_VERSION")
+        ));
     }
     let mut accepting = JoinSet::new();
     for listener in listeners {
@@ -132,78 +164,105 @@ fn enable_fast_open(socket: &Socket) {
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    // 描述符用完时每秒失败十次。单独限量，不与客户端的行互相挤
+    let failures = Limited::new("failures to accept", 1);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let shared = shared.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = serve(stream, &shared).await
-                        && shared.verbose
-                    {
-                        log(format_args!("[{peer}] {e}"));
-                    }
-                });
+                tokio::spawn(async move { serve(stream, peer, &shared).await });
             }
             Err(e) => {
                 // 多半是描述符用完了；等一等，别空转
-                log(format_args!("cannot accept a connection: {e}"));
+                failures.log(format_args!("cannot accept a connection: {e}"));
                 sleep(Duration::from_millis(100)).await;
             }
         }
     }
 }
 
-async fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
+async fn serve(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     let (reader, writer) = stream.split();
     let mut inbound = Inbound::new(reader, Decoder::new(shared.profile.clone()));
     let mut outbound = Outbound::new(writer, shared.profile.clone());
-    let first = first_request(&mut inbound, shared).await?;
-    let result = requests(first, &mut inbound, &mut outbound, shared).await;
+    let Some(first) = first_request(&mut inbound, peer, shared).await else {
+        return;
+    };
+    if let Err(e) = requests(first, &mut inbound, &mut outbound, peer, shared).await {
+        shared.note(&shared.clients, peer, &e);
+    }
 
     // 直接关闭时如果还有没读的数据，内核会发 RST，客户端可能因此丢掉最后收到的内容
     outbound.close().await;
     let _ = timeout(CLOSE_WAIT, inbound.discard()).await;
-    result
 }
 
 /// 等第一个请求。凡是不能证明自己有密钥的，表现都一样：不回应，到时限断开
-async fn first_request(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result<Vec<u8>> {
+async fn first_request(
+    inbound: &mut Inbound<'_>,
+    peer: SocketAddr,
+    shared: &Shared,
+) -> Option<Vec<u8>> {
     let mut place = shared.waiting.enter();
-    let authenticate = async {
-        let result = inbound.next().await;
-        let salt = inbound.decoder.salt().copied();
-        let error = match (result, salt) {
-            (Ok(None), _) => {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "closed before authenticating",
-                ));
-            }
-            (Ok(Some(Event::Data(range))), Some(salt)) => {
-                let record = inbound.bytes(range);
-                if Request::parse(record).is_none() {
-                    // 把服务端发出的数据原样发回来，也能走到这里，所以要先于记盐检查
-                    "malformed request".into()
-                } else if !lock(&shared.salts).insert(&salt) {
-                    "replayed connection".into()
-                } else {
-                    return Ok(record.to_vec());
-                }
-            }
-            (Ok(Some(_)), _) => "malformed request".into(),
-            (Err(e), _) if e.kind() == ErrorKind::InvalidData => {
-                format!("authentication failed: {e}")
-            }
-            (Err(e), _) => return Err(e),
-        };
-        inbound.discard().await?;
-        Err(io::Error::new(ErrorKind::PermissionDenied, error))
-    };
-    tokio::select! {
-        result = authenticate => result,
+    let mut deadline = pin!(sleep(handshake_limit()));
+    let result = tokio::select! {
+        result = authenticate(inbound, shared) => result,
         () = place.evicted() => Err(io::Error::other("evicted: too many unauthenticated connections")),
-        () = sleep(handshake_limit()) => Err(io::Error::new(ErrorKind::TimedOut, "did not authenticate in time")),
+        () = &mut deadline => Err(io::Error::new(ErrorKind::TimedOut, "did not authenticate in time")),
+    };
+    let error = match result {
+        Ok(record) => return Some(record),
+        Err(error) => error,
+    };
+    let recognised = error.kind() == ErrorKind::PermissionDenied;
+    let limited = if recognised {
+        &shared.probes
+    } else {
+        &shared.strangers
+    };
+    shared.note(limited, peer, &format_args!("refused: {error}"));
+    if recognised {
+        tokio::select! {
+            _ = inbound.discard() => {}
+            () = place.evicted() => {}
+            () = deadline => {}
+        }
     }
+    None
+}
+
+/// 错误为 `PermissionDenied` 时，对方还连着
+async fn authenticate(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result<Vec<u8>> {
+    let result = inbound.next().await;
+    let salt = inbound.decoder.salt().copied();
+    let error = match (result, salt) {
+        (Ok(None), _) => {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "closed before authenticating",
+            ));
+        }
+        (Ok(Some(Event::Data(range))), Some(salt)) => {
+            let record = inbound.bytes(range);
+            if Request::parse(record).is_none() {
+                // 把服务端发出的数据原样发回来，也能走到这里，所以要先于记盐检查
+                "malformed request, though the key is right".into()
+            } else if !lock(&shared.salts).insert(&salt) {
+                "replay of an earlier connection".into()
+            } else {
+                return Ok(record.to_vec());
+            }
+        }
+        (Ok(Some(_)), _) => "malformed request, though the key is right".into(),
+        (Err(e), Some(_)) if e.kind() == ErrorKind::InvalidData => {
+            format!("damaged data, though the key is right: {e}")
+        }
+        (Err(e), None) if e.kind() == ErrorKind::InvalidData => {
+            format!("wrong key or mode, or not a Snell client: {e}")
+        }
+        (Err(e), _) => return Err(e),
+    };
+    Err(io::Error::new(ErrorKind::PermissionDenied, error))
 }
 
 fn handshake_limit() -> Duration {
@@ -218,13 +277,18 @@ async fn requests(
     mut record: Vec<u8>,
     inbound: &mut Inbound<'_>,
     outbound: &mut Outbound<'_>,
+    peer: SocketAddr,
     shared: &Shared,
 ) -> io::Result<()> {
     loop {
         match Request::parse(&record) {
             None => return Err(io::Error::new(ErrorKind::InvalidData, "malformed request")),
             Some(Request::Ping) => return outbound.send(&[REPLY_PONG]).await,
-            Some(Request::Udp) => return udp::serve(inbound, outbound, &shared.dialer).await,
+            Some(Request::Udp) => {
+                let note = |what: &dyn Display| shared.note(&shared.datagrams, peer, what);
+                let result = udp::serve(inbound, outbound, &shared.dialer, note).await;
+                return result.map_err(|e| io::Error::other(format!("udp session: {e}")));
+            }
             Some(Request::Connect {
                 reuse,
                 target,
@@ -233,28 +297,43 @@ async fn requests(
                 let early = data.to_vec();
                 record = Vec::new();
                 inbound.park();
+                let start = Instant::now();
                 let stream = match shared.dialer.connect(&target).await {
                     Ok(stream) => stream,
                     Err(e) => {
-                        outbound.send(&error_reply(e.code, e.message)).await?;
-                        return Err(io::Error::other(format!(
-                            "cannot connect to {:?}:{}: {}",
-                            target.host, target.port, e.message
-                        )));
+                        let took = start.elapsed();
+                        let why = format!("cannot connect to {target}: {e}, after {took:.1?}");
+                        // 客户端可能已经走了，发不出去也要说清楚原来的问题
+                        let _ = outbound.send(&error_reply(e.code, e.message)).await;
+                        return Err(io::Error::other(why));
                     }
                 };
+                let took = start.elapsed();
+                if took >= SLOW_CONNECT {
+                    let line = format_args!("slow to connect to {target}: {took:.1?}");
+                    shared.note(&shared.clients, peer, &line);
+                }
                 match relay(inbound, outbound, stream, early, reuse).await {
                     Ok(()) => {}
                     Err(Stop::Done) => return Ok(()),
-                    Err(Stop::Failed(e)) => return Err(e),
+                    Err(Stop::Failed(e)) => {
+                        let took = start.elapsed();
+                        let why = format!("{target}: {e}, after {took:.1?}");
+                        return Err(io::Error::other(why));
+                    }
                 }
             }
         }
         let Ok(next) = timeout(REUSE_IDLE, inbound.next()).await else {
             return Ok(());
         };
-        let Some(Event::Data(range)) = next? else {
-            return Ok(());
+        let range = match next {
+            Ok(Some(Event::Data(range))) => range,
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                return Err(io::Error::other(format!("between requests: {e}")));
+            }
+            // 空着的连接断了，没有请求受影响
+            _ => return Ok(()),
         };
         record.extend_from_slice(inbound.bytes(range));
     }

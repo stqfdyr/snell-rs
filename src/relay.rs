@@ -13,7 +13,7 @@ use std::{
     ops::Range,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     task::{Poll, ready},
@@ -124,7 +124,7 @@ pub async fn relay(
 ) -> Result<(), Stop> {
     let progress = Progress::default();
     let (from_target, to_target) = target.split();
-    let result = tokio::select! {
+    let mut result = tokio::select! {
         result = async {
             tokio::try_join!(
                 upload(inbound, to_target, early, &progress),
@@ -137,7 +137,28 @@ pub async fn relay(
         // 上传没有完整结束：让目标看到连接被重置，不能当成正常结束
         let _ = target.set_zero_linger();
     }
-    result
+    let [up, down] = [&progress.up, &progress.down].map(|count| count.load(Relaxed));
+    // 没发过数据的多半是浏览器预先建好、没用上的连接，不算异常
+    if matches!(result, Err(Stop::Done)) && up > 0 && down == 0 {
+        // 客户端先结束的，多半是等不及走了，不能说是目标的错
+        let why = if progress.uploaded.load(Relaxed) {
+            "no answer before the client finished"
+        } else {
+            "target closed without answering"
+        };
+        result = Err(io::Error::other(why).into());
+    }
+    result.map_err(|stop| match stop {
+        Stop::Failed(e) => {
+            Stop::Failed(io::Error::other(format!("{e}, {up} bytes up, {down} down")))
+        }
+        Stop::Done => stop,
+    })
+}
+
+/// 写明是哪一边出的错
+fn at(side: &str, error: io::Error) -> Stop {
+    Stop::Failed(io::Error::other(format!("{side} side: {error}")))
 }
 
 /// 两个方向共用的状态
@@ -148,9 +169,12 @@ struct Progress {
     half_closed: AtomicBool,
     /// 客户端发来的数据已完整结束
     uploaded: AtomicBool,
-    /// 写目标时得知连接已被重置。内核只报告一次，之后读到的是 0，
+    /// 写目标时得知连接已经坏了（系统错误码）。内核只报告一次，之后读到的是 0，
     /// 看起来像正常结束，所以要记下来
-    target_reset: AtomicBool,
+    target_error: OnceLock<i32>,
+    /// 从客户端、从目标收到的字节数
+    up: AtomicU64,
+    down: AtomicU64,
 }
 
 impl Progress {
@@ -165,10 +189,12 @@ impl Progress {
 
     /// 记下写目标的结果，返回是否成功
     fn wrote(&self, result: &io::Result<()>) -> bool {
+        // EPIPE 只说明目标不再收，它发来的仍可能是完整的
         if let Err(e) = result
-            && e.kind() == ErrorKind::ConnectionReset
+            && e.kind() != ErrorKind::BrokenPipe
+            && let Some(code) = e.raw_os_error()
         {
-            self.target_reset.store(true, Relaxed);
+            let _ = self.target_error.set(code);
         }
         result.is_ok()
     }
@@ -186,6 +212,11 @@ impl Progress {
     }
 }
 
+/// 只有一个线程在写，不必用更贵的原子加法
+fn add(count: &AtomicU64, len: usize) {
+    count.store(count.load(Relaxed) + len as u64, Relaxed);
+}
+
 async fn upload(
     inbound: &mut Inbound<'_>,
     mut target: WriteHalf<'_>,
@@ -193,6 +224,7 @@ async fn upload(
     progress: &Progress,
 ) -> Result<(), Stop> {
     // 目标不再收数据时，它发来的内容可能还没转完，所以不算出错，只是把后面的丢掉
+    add(&progress.up, early.len());
     let mut open = progress.wrote(&target.write_all(&early).await);
     drop(early);
     loop {
@@ -200,9 +232,10 @@ async fn upload(
         let last = loop {
             match inbound
                 .decode()
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?
+                .map_err(|e| at("client", io::Error::other(e)))?
             {
                 Some(Event::Data(range)) => {
+                    add(&progress.up, range.len());
                     if batch.push(range) {
                         break None;
                     }
@@ -217,9 +250,9 @@ async fn upload(
             // 没有结束记录就断开：对命令 1 这是正常情形，所以仍当作结束，
             // 除非断在一条记录中间
             Some(false) => {
-                let closed = inbound.fill().await? == 0;
+                let closed = inbound.fill().await.map_err(|e| at("client", e))? == 0;
                 if closed && inbound.is_mid_record() {
-                    return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
+                    return Err(at("client", ErrorKind::UnexpectedEof.into()));
                 }
                 closed
             }
@@ -302,9 +335,10 @@ async fn download(
             Err(e) => Err(e),
         };
         let read = match read {
-            Ok((_, 0)) if progress.target_reset.load(Relaxed) => {
-                Err(ErrorKind::ConnectionReset.into())
-            }
+            Ok(done) if done.1 == 0 => match progress.target_error.get() {
+                Some(code) => Err(io::Error::from_raw_os_error(*code)),
+                None => Ok(done),
+            },
             read => read,
         };
         let started = head.is_empty();
@@ -313,19 +347,20 @@ async fn download(
             Err(e) if started => {
                 // 命令 5 不发结束记录就断开已足以说明；命令 1 平时也没有结束记录
                 if !reuse {
-                    client.cut_off().await?;
+                    let _ = client.cut_off().await;
                 }
-                return Err(e.into());
+                return Err(at("target", e));
             }
             Err(e) => {
-                let DialError { code, message } = e.into();
-                client.send(&error_reply(code, message)).await?;
-                return Err(Stop::Done);
+                let reason = DialError::from(io::Error::from(e.kind()));
+                let reply = error_reply(reason.code, reason.message);
+                let _ = client.send(&reply).await;
+                return Err(at("target", e));
             }
         };
         if len == 0 {
             if started && reuse {
-                client.end().await?;
+                client.end().await.map_err(|e| at("client", e))?;
                 progress.half_close();
                 return Ok(());
             }
@@ -335,13 +370,15 @@ async fn download(
                 } else {
                     (0xff, "end of file")
                 };
-                client.send(&error_reply(code, message)).await?;
+                let reply = error_reply(code, message);
+                client.send(&reply).await.map_err(|e| at("client", e))?;
             }
             // 与官方一致：不等客户端发完
             return Err(Stop::Done);
         }
         progress.moved();
-        client.write(&out).await?;
+        add(&progress.down, len);
+        client.write(&out).await.map_err(|e| at("client", e))?;
         head = &[];
         busy = len >= READ_SIZE / 2;
     }
@@ -418,6 +455,23 @@ mod tests {
         }
         let quiet = start.elapsed() - HOUR * 11 / 2;
         assert!(quiet > HOUR - Duration::from_secs(20) && quiet < HOUR * 11 / 10);
+    }
+
+    /// 网络断了，写目标时内核报告超时，之后读到的 0 不能当成正常结束
+    #[tokio::test]
+    async fn a_failed_write_is_not_mistaken_for_the_end() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut target = TcpStream::connect(address).await.unwrap();
+        drop(listener.accept().await.unwrap());
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let _peer = listener.accept().await.unwrap();
+        let progress = Progress::default();
+        assert!(!progress.wrote(&Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))));
+        let profile = Arc::new(Profile::new(b"0123456789abcdef"));
+        let mut outbound = Outbound::new(client.split().1, profile);
+        let result = download(target.split().0, &mut outbound, true, &progress).await;
+        assert!(matches!(result, Err(Stop::Failed(_))));
     }
 
     #[tokio::test(start_paused = true)]

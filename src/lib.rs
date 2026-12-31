@@ -7,6 +7,7 @@ pub mod config;
 mod dial;
 mod handshake;
 mod inbound;
+mod log;
 pub mod proto;
 mod relay;
 mod server;
@@ -14,16 +15,7 @@ mod udp;
 
 pub use server::run;
 
-use std::{
-    fmt,
-    io::{self, Write},
-    sync::{Mutex, MutexGuard, PoisonError},
-};
-
-/// 写一行日志。不用 `eprintln!`：它写不出去会 panic，而日志没人收时服务应该照常
-fn log(line: fmt::Arguments<'_>) {
-    let _ = writeln!(io::stderr(), "{line}");
-}
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// 某条连接持锁时出了程序错误，不该连累其他连接
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

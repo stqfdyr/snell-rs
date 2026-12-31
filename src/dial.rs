@@ -7,12 +7,13 @@ use crate::{
 use hickory_resolver::{
     TokioResolver,
     config::{LookupIpStrategy, NameServerConfig, ResolverConfig},
-    net::runtime::TokioRuntimeProvider,
+    net::{NetError, runtime::TokioRuntimeProvider},
     proto::rr::Name,
 };
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use std::{
     collections::VecDeque,
+    fmt,
     io::{self, ErrorKind, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::AsFd,
@@ -39,16 +40,26 @@ const MAX_ADDRESSES: usize = 16;
 pub struct DialError {
     pub code: u8,
     pub message: &'static str,
+    /// 写进日志的原因，比发给客户端的文字具体
+    detail: Option<String>,
+}
+
+impl fmt::Display for DialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.detail.as_deref().unwrap_or(self.message))
+    }
 }
 
 impl DialError {
     const DNS: Self = Self {
         code: 0x64,
         message: "DNS Failed",
+        detail: None,
     };
     pub const FORBIDDEN: Self = Self {
         code: 0xff,
         message: "destination not allowed",
+        detail: None,
     };
 }
 
@@ -63,7 +74,13 @@ impl From<io::Error> for DialError {
             ErrorKind::HostUnreachable => (0x08, "host is unreachable"),
             _ => (0xff, "Unknown error"),
         };
-        Self { code, message }
+        // 比如描述符用完，发给客户端的只是“未知错误”
+        let detail = (code == 0xff).then(|| error.to_string());
+        Self {
+            code,
+            message,
+            detail,
+        }
     }
 }
 
@@ -152,7 +169,17 @@ impl Dialer {
                 }
             }
         }
-        Err(failure.map_or_else(|| found.failure(), DialError::from))
+        let Some(e) = failure else {
+            return Err(found.failure());
+        };
+        // 只试过本机去不了的地址时，真正的原因可能是另一族没有查到
+        let detail = found
+            .trouble()
+            .filter(|_| e.kind() == ErrorKind::NetworkUnreachable)
+            .map(|why| format!("{e}, {why}"));
+        let mut error = DialError::from(e);
+        error.detail = detail.or(error.detail);
+        Err(error)
     }
 
     /// 给 UDP 用的一个地址。UDP 发出去没有回音，不能像 TCP 那样换着试，
@@ -178,14 +205,17 @@ impl Dialer {
         // 照原样去查。按主机名规则检查会拒掉真实在用的域名，如中间带下划线的。
         // 这样得到的是完整域名，不会套用 resolv.conf 里的 search
         let labels = name.strip_suffix('.').unwrap_or(name).split('.');
-        let name = Name::from_labels(labels.map(str::as_bytes)).map_err(|_| DialError::DNS)?;
+        let name = Name::from_labels(labels.map(str::as_bytes)).map_err(|_| DialError {
+            detail: Some("not a valid name".into()),
+            ..DialError::DNS
+        })?;
         let mut running = JoinSet::new();
         for (family, resolver) in self.resolvers.iter().enumerate() {
             let (resolver, name) = (resolver.clone(), name.clone());
             running.spawn(async move {
                 let answer = resolver.lookup_ip(name).await;
                 let all = answer.map(|all| all.iter().take(MAX_ADDRESSES).collect());
-                (family, all.unwrap_or_default())
+                (family, all)
             });
         }
         Ok(Lookup {
@@ -195,6 +225,7 @@ impl Dialer {
             turn: 0,
             patience: None,
             exists: false,
+            trouble: None,
         })
     }
 }
@@ -219,7 +250,7 @@ fn resolver(dns: &[IpAddr], family: LookupIpStrategy) -> Result<Arc<TokioResolve
 /// 一个域名的解析。两族地址分开查，这样一族没有回应时不耽误另一族
 struct Lookup<'a> {
     dialer: &'a Dialer,
-    running: JoinSet<(usize, Vec<IpAddr>)>,
+    running: JoinSet<(usize, Result<Vec<IpAddr>, NetError>)>,
     /// 允许访问、还没取走的地址，下标 0 是首选的一族
     ready: [VecDeque<IpAddr>; 2],
     /// 下一个该取哪一族。两族交替，一族不通时第二次尝试就换到另一族
@@ -228,6 +259,8 @@ struct Lookup<'a> {
     patience: Option<Instant>,
     /// 域名有地址，不管允不允许访问
     exists: bool,
+    /// 查询失败的原因。两族都失败时，留更能说明问题的那个
+    trouble: Option<NetError>,
 }
 
 impl Lookup<'_> {
@@ -260,9 +293,21 @@ impl Lookup<'_> {
         }
     }
 
-    fn add(&mut self, family: usize, all: Vec<IpAddr>) {
+    fn add(&mut self, family: usize, answer: Result<Vec<IpAddr>, NetError>) {
         self.patience
             .get_or_insert_with(|| Instant::now() + RESOLUTION_DELAY);
+        let all = answer.unwrap_or_else(|e| {
+            // 域名不存在是对两族说的，最确定；“没有这种地址”很平常，不如另一族的故障要紧
+            let weight = |e: &NetError| (e.is_nx_domain(), !e.is_no_records_found());
+            if self
+                .trouble
+                .as_ref()
+                .is_none_or(|old| weight(&e) > weight(old))
+            {
+                self.trouble = Some(e);
+            }
+            Vec::new()
+        });
         self.exists |= !all.is_empty();
         let all = all.into_iter().map(|ip| ip.to_canonical());
         self.ready[family].extend(all.filter(|ip| self.dialer.allows(*ip)));
@@ -271,9 +316,22 @@ impl Lookup<'_> {
     /// 一个能试的地址都没有时，是什么原因
     fn failure(&self) -> DialError {
         if self.exists {
-            DialError::FORBIDDEN
-        } else {
-            DialError::DNS
+            return DialError::FORBIDDEN;
+        }
+        let why = self.trouble();
+        DialError {
+            detail: Some(why.unwrap_or_else(|| "the name has no address".into())),
+            ..DialError::DNS
+        }
+    }
+
+    /// 没有查全是什么原因；两族都有了答复就是 `None`
+    fn trouble(&self) -> Option<String> {
+        match &self.trouble {
+            Some(e) if e.is_nx_domain() => Some("no such name".into()),
+            Some(e) if !e.is_no_records_found() => Some(format!("DNS failed: {e}")),
+            _ if !self.running.is_empty() => Some("no answer from DNS".into()),
+            _ => None,
         }
     }
 }
@@ -473,7 +531,7 @@ mod tests {
             let all = all.iter().map(|text| ip(text)).collect();
             found.running.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(millis)).await;
-                (family, all)
+                (family, Ok(all))
             });
         }
         let start = Instant::now();

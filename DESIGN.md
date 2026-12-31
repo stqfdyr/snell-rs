@@ -30,6 +30,7 @@ multiple users, older protocol versions, other v6 modes.
 | `relay` | Moves data between the client and the target |
 | `dial` | Resolves names, refuses private addresses, connects |
 | `udp` | UDP sessions |
+| `log` | Writes a line, within limits and without waiting |
 | `server` | Listens, authenticates, dispatches requests |
 
 `unsafe` is denied, except for the one call that turns on TCP Fast Open, which
@@ -94,6 +95,13 @@ Numbers are from the lab machine, one core, without VAES.
   way, connecting a UDP socket and seeing whether it gets the target's own
   address, misses second IPv4 addresses and IPv6 prefixes routed here. The
   netlink crates add 5 to 14 crates for this single question.
+- **Errors carry the explanation, one place logs them.** An error says which
+  site, which side and how much was transferred. Nothing is timed or counted for
+  statistics.
+- **Logging cannot hurt the service.** At most 60 lines a minute about requests, 60
+  about UDP, 10 about wrong keys and replays and 10 about connections that show
+  no key. When nobody reads the log, lines are lost, because waiting would stop
+  the only thread.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.
 

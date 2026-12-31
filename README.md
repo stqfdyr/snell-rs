@@ -43,6 +43,31 @@ psk = <12 to 255 bytes, for example from: openssl rand -hex 16>
 
 Fast Open also needs `sysctl net.ipv4.tcp_fastopen=3`.
 
+## Log
+
+Problems of the server itself always go to standard error. With `-v`, so does
+one line for every request that failed or took over a second to connect, which
+**names the site**.
+
+```
+[client] cannot connect to site.example:443: no such name, after 3.1ms
+[client] slow to connect to site.example:443: 1.2s
+[client] site.example:443: target side: Connection reset by peer (os error 104), 517 bytes up, 0 down, after 80.2ms
+[client] udp to site.example:443 failed: no such name
+[client] refused: replay of an earlier connection
+```
+
+"target side" is the site or the way to it, "client side" the client or the way
+to it. "up" is what came from the client, "down" what came from the site.
+"refused" lines are scanners, a wrong key, or an attack.
+
+"no answer before the client finished" is a slow site, a page closed early, or a
+protocol that only sends. Lines are written when a connection ends, so a site
+that hangs without closing shows up late.
+
+A minute has room for 60 lines about failed requests and 60 about UDP; when more
+are left out, a line says so. A UDP session names each target once.
+
 ## Build and test
 
 ```sh

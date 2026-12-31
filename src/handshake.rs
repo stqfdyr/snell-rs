@@ -1,6 +1,6 @@
 //! 对付没有密钥的人：重放、占着连接不说话、探测。
 
-use crate::{lock, log, proto::SALT_LEN};
+use crate::{lock, log::log, proto::SALT_LEN};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -28,8 +28,10 @@ struct SaltFile {
     len: u64,
     /// 还没写进去的
     unsaved: Vec<u8>,
-    /// 上一次没写成。只在变化时说一声，免得刷屏
+    /// 上一次没写成
     failing: bool,
+    /// 日志里说过的是不是没写成。只在变化时说一声，免得刷屏
+    reported: bool,
 }
 
 impl SaltFile {
@@ -44,6 +46,7 @@ impl SaltFile {
             file,
             unsaved: Vec::new(),
             failing: false,
+            reported: false,
         })
     }
 
@@ -51,13 +54,17 @@ impl SaltFile {
     fn store(&mut self, id: [u8; 8]) {
         self.unsaved.extend(id);
         let result = self.flush();
-        if result.is_err() != self.failing {
-            self.failing = result.is_err();
-            match result {
+        self.failing = result.is_err();
+        if self.failing != self.reported {
+            let written = match result {
                 Ok(()) => log(format_args!("replay records are stored again")),
                 Err(e) => log(format_args!(
                     "cannot store replay records, will keep trying: {e}"
                 )),
+            };
+            // 日志没写成就下次再说
+            if written {
+                self.reported = self.failing;
             }
         }
     }
@@ -89,11 +96,14 @@ impl SaltFile {
                 *self = Self {
                     unsaved,
                     failing: self.failing,
+                    reported: self.reported,
                     ..new
                 };
             }
             // 接着写原来的文件，只是多占些地方
-            Err(e) => log(format_args!("cannot rotate replay records: {e}")),
+            Err(e) => {
+                log(format_args!("cannot rotate replay records: {e}"));
+            }
         }
     }
 }

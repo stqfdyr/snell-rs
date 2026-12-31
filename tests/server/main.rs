@@ -8,6 +8,7 @@
 
 mod better;
 mod harness;
+mod log;
 mod same;
 
 use harness::*;
@@ -149,6 +150,10 @@ async fn receive(socket: &UdpSocket) -> Option<(Vec<u8>, std::net::SocketAddr)> 
 /// - `dual.test` 还有 ::1
 /// - `far.test` 还有一个本机没有路由可去的 IPv6 地址（要在没有 IPv6 默认路由的地方测）
 /// - `mute.test` 查 IPv6 时没有回应
+/// - `half.test` 没有 IPv6 地址，查 IPv4 时没有回应
+/// - `late.test`、`later.test` 查 IPv4 时隔 1.1 秒才回应
+/// - `typo.test` 查 IPv4 说不存在，查 IPv6 出错
+/// - `lost.test` 的 IPv6 地址去不了，查 IPv4 出错
 /// - `flaky.test` 第一秒内查询都失败
 ///
 /// 其余域名不存在
@@ -171,7 +176,16 @@ async fn dns() -> String {
                 b"far" => (0, v6("2001:db8:dead::1")),
                 b"four" | b"under_score" | b"-dash" => (0, None),
                 b"mute" if is_ipv6 => continue,
-                b"mute" => (0, None),
+                b"half" if !is_ipv6 => continue,
+                b"mute" | b"half" => (0, None),
+                b"late" | b"later" => {
+                    let wait = if is_ipv6 { 0 } else { 1100 };
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    (0, None)
+                }
+                b"typo" => (if is_ipv6 { 2 } else { 3 }, None),
+                // 向多播地址建 TCP 连接，内核立刻说网络不可达
+                b"lost" => (if is_ipv6 { 0 } else { 2 }, v6("ff0e::1")),
                 b"flaky" => {
                     let since = flaky_since.get_or_insert_with(std::time::Instant::now);
                     let failing = since.elapsed() < Duration::from_secs(1);
