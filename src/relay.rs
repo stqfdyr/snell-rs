@@ -140,7 +140,13 @@ pub async fn relay(
     let [up, down] = [&progress.up, &progress.down].map(|count| count.load(Relaxed));
     // 没发过数据的多半是浏览器预先建好、没用上的连接，不算异常
     if matches!(result, Err(Stop::Done)) && up > 0 && down == 0 {
-        result = Err(io::Error::other("target closed without answering").into());
+        // 客户端先结束的，多半是等不及走了，不能说是目标的错
+        let why = if progress.uploaded.load(Relaxed) {
+            "no answer before the client finished"
+        } else {
+            "target closed without answering"
+        };
+        result = Err(io::Error::other(why).into());
     }
     result.map_err(|stop| match stop {
         Stop::Failed(e) => {

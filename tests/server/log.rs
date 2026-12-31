@@ -64,6 +64,12 @@ async fn says_which_side_broke_a_transfer() {
     let mut client = server.connect().await;
     drop(origin.open(&mut client, 5).await);
     server.logged(&[&name, "closed without answering"]).await;
+    let mut client = server.connect().await;
+    let mut target = origin.open(&mut client, 5).await;
+    client.end().await;
+    assert_eq!(outcome(&mut target).await.unwrap(), 0);
+    drop(target);
+    server.logged(&[&name, "no answer before the client"]).await;
 }
 
 #[tokio::test]
@@ -130,4 +136,20 @@ async fn keeps_working_when_nobody_reads_the_log() {
     let server = started("allow-private = true", Log::Full).await;
     let origin = Origin::new().await;
     origin.open(&mut server.connect().await, 5).await;
+}
+
+/// 描述符用完时每秒失败十次，只说一次
+#[tokio::test]
+async fn reports_running_out_of_files_once() {
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_snell-rs"));
+    let server = Server::start_as(program, "", Some(40), Log::Kept(false)).await;
+    let mut held = Vec::new();
+    for _ in 0..50 {
+        // 没有密钥的连接占不满描述符，超出的会被挤掉
+        let mut client = server.connect().await;
+        client.send(&[1, 6, 0]).await;
+        held.push(client);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.log().matches("cannot accept").count(), 1);
 }

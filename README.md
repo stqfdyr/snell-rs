@@ -58,7 +58,8 @@ one line for every request that failed or took over a second to connect, which
 ```
 
 "target side" is the site or the way to it, "client side" the client or the way
-to it. "refused" lines are scanners, a wrong key, or an attack.
+to it. "no answer before the client finished" is a site that is slow or stuck, or
+a page closed early. "refused" lines are scanners, a wrong key, or an attack.
 
 ## Build and test
 

@@ -157,6 +157,8 @@ fn enable_fast_open(socket: &Socket) {
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    // 描述符用完时每秒失败十次。单独限量，不与客户端的行互相挤
+    let failures = Limited::new(1);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
@@ -165,9 +167,7 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
             }
             Err(e) => {
                 // 多半是描述符用完了；等一等，别空转
-                shared
-                    .clients
-                    .log(format_args!("cannot accept a connection: {e}"));
+                failures.log(format_args!("cannot accept a connection: {e}"));
                 sleep(Duration::from_millis(100)).await;
             }
         }
@@ -281,9 +281,10 @@ async fn requests(
                 let stream = match shared.dialer.connect(&target).await {
                     Ok(stream) => stream,
                     Err(e) => {
-                        outbound.send(&error_reply(e.code, e.message)).await?;
                         let took = start.elapsed();
                         let why = format!("cannot connect to {target}: {e}, after {took:.1?}");
+                        // 客户端可能已经走了，发不出去也要说清楚原来的问题
+                        let _ = outbound.send(&error_reply(e.code, e.message)).await;
                         return Err(io::Error::other(why));
                     }
                 };
