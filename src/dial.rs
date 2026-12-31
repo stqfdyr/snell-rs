@@ -316,7 +316,11 @@ impl Lookup<'_> {
         }
         let detail = match &self.trouble {
             Some(e) if e.is_nx_domain() => "no such name".into(),
-            Some(e) if e.is_no_records_found() => "the name has no address".into(),
+            // 一族说没有，另一族到时限还没有回应：不能断定这个域名没有地址
+            Some(e) if e.is_no_records_found() && self.running.is_empty() => {
+                "the name has no address".into()
+            }
+            Some(e) if e.is_no_records_found() => "no answer from DNS".into(),
             Some(e) => format!("DNS failed: {e}"),
             None => "no answer from DNS".into(),
         };

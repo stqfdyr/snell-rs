@@ -40,7 +40,13 @@ pub async fn serve(
     session: &Session<'_>,
 ) -> io::Result<()> {
     client.send(&[REPLY_TUNNEL]).await?;
-    let (socket, dual) = bind()?;
+    let (socket, dual) = match bind() {
+        Ok(bound) => bound,
+        Err(e) => {
+            session.failed(&e);
+            return Ok(());
+        }
+    };
     let last = std::sync::Mutex::new(Instant::now());
     let active = || *lock(&last) = Instant::now();
     let idle = async {
@@ -102,6 +108,7 @@ async fn to_targets(
                     send(socket, dual, &target, address, payload, session).await;
                     remember(&mut known, target, address);
                 } else if resolving.len() < MAX_RESOLVING {
+                    session.resolving(&target);
                     let (dialer, payload) = (dialer.clone(), payload.to_vec());
                     resolving.spawn(async move {
                         let found = dialer.resolve(&target).await;
@@ -112,6 +119,7 @@ async fn to_targets(
                 }
             }
             Some(Ok((target, found, payload))) = resolving.join_next() => {
+                session.resolved(&target);
                 let address = match found {
                     Ok(address) => Some(address),
                     Err(DialError::FORBIDDEN) => None,
@@ -187,7 +195,10 @@ async fn to_client(
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    session.failed(&e);
+                    return Ok(());
+                }
             }
         }
         drop(packet);

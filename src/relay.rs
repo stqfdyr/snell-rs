@@ -5,6 +5,7 @@ use crate::{
     dial::DialError,
     inbound::Inbound,
     journal::{Request, Side},
+    lock,
     proto::{Encoder, Event, Plan, Profile, REPLY_TUNNEL, SALT_LEN, error_reply},
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -14,7 +15,7 @@ use std::{
     ops::Range,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     task::{Poll, ready},
@@ -167,8 +168,12 @@ struct Progress {
     /// 发给目标、发给客户端的字节数
     up: AtomicU64,
     down: AtomicU64,
-    /// 第一次把数据发给目标的时刻
-    asked: OnceLock<tokio::time::Instant>,
+    /// 目标回应之前，最后一次把数据发给它的时刻。只记第一次的话，
+    /// 客户端慢慢上传的时间会算到目标头上
+    asked: Mutex<Option<tokio::time::Instant>>,
+    /// 正在等客户端、等目标收下数据
+    to_client: AtomicBool,
+    to_target: AtomicBool,
 }
 
 impl Progress {
@@ -186,7 +191,9 @@ impl Progress {
         match result {
             Ok(()) if len > 0 => {
                 add(&self.up, len);
-                self.asked.get_or_init(tokio::time::Instant::now);
+                if self.down.load(Relaxed) == 0 {
+                    *lock(&self.asked) = Some(tokio::time::Instant::now());
+                }
             }
             Err(e) if e.kind() == ErrorKind::ConnectionReset => {
                 self.target_reset.store(true, Relaxed);
@@ -205,11 +212,12 @@ impl Progress {
             quiet = if is_quiet { quiet + 1 } else { 0 };
             before = moves;
         }
-        // 没有动静的是还没结束的那一边
-        let side = if self.uploaded.load(Relaxed) {
-            Side::Target
-        } else {
-            Side::Client
+        // 剩下的那个方向卡在哪一头：没有数据来，还是对方不收
+        let side = match self.uploaded.load(Relaxed) {
+            true if self.to_client.load(Relaxed) => Side::Client,
+            true => Side::Target,
+            false if self.to_target.load(Relaxed) => Side::Target,
+            false => Side::Client,
         };
         let error = io::Error::new(ErrorKind::TimedOut, "silent since the other side finished");
         Stop::Failed(side, error)
@@ -228,7 +236,9 @@ async fn upload(
     progress: &Progress,
 ) -> Result<(), Stop> {
     // 目标不再收数据时，它发来的内容可能还没转完，所以不算出错，只是把后面的丢掉
+    progress.to_target.store(true, Relaxed);
     let mut open = progress.wrote(early.len(), &target.write_all(&early).await);
+    progress.to_target.store(false, Relaxed);
     drop(early);
     loop {
         let mut batch = Batch::default();
@@ -247,7 +257,9 @@ async fn upload(
             }
         };
         let len = batch.len();
+        progress.to_target.store(true, Relaxed);
         open = open && progress.wrote(len, &batch.send(&mut target, inbound).await);
+        progress.to_target.store(false, Relaxed);
         let ended = match last {
             Some(true) => true,
             // 没有结束记录就断开：对命令 1 这是正常情形，所以仍当作结束，
@@ -385,9 +397,11 @@ async fn download(
         }
         progress.moved();
         if !started {
-            request.answered(progress.asked.get().copied());
+            request.answered(*lock(&progress.asked));
         }
+        progress.to_client.store(true, Relaxed);
         client.write(&out).await?;
+        progress.to_client.store(false, Relaxed);
         add(&progress.down, len);
         head = &[];
         busy = len >= READ_SIZE / 2;
@@ -465,6 +479,31 @@ mod tests {
         }
         let quiet = start.elapsed() - HOUR * 11 / 2;
         assert!(quiet > HOUR - Duration::from_secs(20) && quiet < HOUR * 11 / 10);
+    }
+
+    /// 一方不收数据时，不能怪另一方不发
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_blamed_on_the_side_that_causes_it() {
+        for (uploaded, blocked, want) in [
+            (true, false, Side::Target),
+            (true, true, Side::Client),
+            (false, false, Side::Client),
+            (false, true, Side::Target),
+        ] {
+            let progress = Progress::default();
+            progress.half_close();
+            progress.uploaded.store(uploaded, Relaxed);
+            let writing = if uploaded {
+                &progress.to_client
+            } else {
+                &progress.to_target
+            };
+            writing.store(blocked, Relaxed);
+            let Stop::Failed(side, _) = progress.stalled().await else {
+                panic!("not reported")
+            };
+            assert_eq!(side, want, "uploaded {uploaded}, blocked {blocked}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

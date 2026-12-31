@@ -103,7 +103,7 @@ Numbers are from the lab machine, one core, without VAES.
   SYN after one second, so reaching it means that something was lost or did not
   answer in time.
 - **Logging cannot hurt the service.** People without the key get at most 5 lines
-  a minute, replays another 5, clients 60. When nobody reads the log and the pipe is full, lines are
+  a minute, replayed or malformed connections another 5, clients 60. When nobody reads the log and the pipe is full, lines are
   dropped, because waiting would stop the only thread.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.

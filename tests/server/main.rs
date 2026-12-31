@@ -150,6 +150,7 @@ async fn receive(socket: &UdpSocket) -> Option<(Vec<u8>, std::net::SocketAddr)> 
 /// - `dual.test` 还有 ::1
 /// - `far.test` 还有一个本机没有路由可去的 IPv6 地址（要在没有 IPv6 默认路由的地方测）
 /// - `mute.test` 查 IPv6 时没有回应
+/// - `half.test` 没有 IPv6 地址，查 IPv4 时没有回应
 /// - `flaky.test` 第一秒内查询都失败
 /// - `late.test` 查 IPv4 时隔 1.1 秒才回应
 ///
@@ -173,7 +174,8 @@ async fn dns() -> String {
                 b"far" => (0, v6("2001:db8:dead::1")),
                 b"four" | b"under_score" | b"-dash" => (0, None),
                 b"mute" if is_ipv6 => continue,
-                b"mute" => (0, None),
+                b"half" if !is_ipv6 => continue,
+                b"mute" | b"half" => (0, None),
                 b"late" => {
                     if !is_ipv6 {
                         tokio::time::sleep(Duration::from_millis(1100)).await;

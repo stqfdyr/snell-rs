@@ -54,14 +54,17 @@ names the site**; requests that went well are never logged.
 |---|---|
 | `site:443 not connected: … after 10.0s (dns 3.1ms)` | The site, or DNS if the reason says so |
 | `site:443 slow to connect: 1.2s (dns 1.1s), using 192.0.2.1` | DNS if it took most of the time, otherwise the route to that address |
-| `site:443 slow to answer: 4.2s after the first data` | The site |
+| `site:443 slow to answer: 4.2s after the last data` | The site, or the route to it |
 | `site:443 broken: target side: …` | The site closed or lost the connection |
 | `site:443 broken: client side: …` | The client, or the line between it and the server |
 | `site:443 broken: target closed without answering …` | The site, or a client that gave up waiting |
+| `bad data from the client: …` | A broken client, or someone changing the data on its way |
 | `lost the client: …` | The client's network changed or went away while the connection was idle |
 | `udp site:443 dropped: …`, `udp session ended …` | UDP that could not be sent, or got no answer |
+| `udp failed on this server: …` | The server, for example out of file descriptors |
 | `no valid key: authentication failed …` | Scanners, or a client with the wrong key |
 | `no valid key: closed before …`, `did not authenticate in time` | Scanners, or a client that opened a connection without using it |
+| `malformed: …` | The key is right: a client that speaks another version, or someone sending recorded data back |
 | `replayed: …` | Someone recorded a real connection and sent it again. Refused, and the target is not contacted |
 | `the server or the machine was stuck for 0.4s` | The server: everything waited that long |
 | `last hour: 812 requests (3 slow, …) …` | Whether failures are rare, and whether memory grows |

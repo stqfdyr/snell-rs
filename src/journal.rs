@@ -81,6 +81,7 @@ struct Counts {
     broken: AtomicU64,
     strangers: AtomicU64,
     replays: AtomicU64,
+    malformed: AtomicU64,
 }
 
 pub struct Journal {
@@ -135,7 +136,7 @@ impl Journal {
                 for (quota, whom) in [
                     (&self.clients, "clients"),
                     (&self.strangers, "connections without the key"),
-                    (&self.replays, "replayed connections"),
+                    (&self.replays, "replayed or malformed connections"),
                     (&stuck, "being stuck"),
                 ] {
                     let left_out = quota.renew();
@@ -154,7 +155,16 @@ impl Journal {
     /// 有了总数，才知道出错的算多还是少
     fn summary(&self) -> String {
         let counts = &self.counts;
-        let [requests, udp, slow, unreachable, broken, strangers, replays] = [
+        let [
+            requests,
+            udp,
+            slow,
+            unreachable,
+            broken,
+            strangers,
+            replays,
+            malformed,
+        ] = [
             &counts.requests,
             &counts.udp,
             &counts.slow,
@@ -162,11 +172,12 @@ impl Journal {
             &counts.broken,
             &counts.strangers,
             &counts.replays,
+            &counts.malformed,
         ]
         .map(|count| count.swap(0, Relaxed));
         format!(
             "{requests} requests ({slow} slow, {unreachable} not connected, \
-             {broken} broken), {udp} udp sessions, {strangers} connections without the key, {replays} replayed; \
+             {broken} broken), {udp} udp sessions, {strangers} connections without the key, {replays} replayed, {malformed} malformed; \
              now {} connections, {} memory",
             self.open.load(Relaxed),
             memory().as_deref().unwrap_or("unknown"),
@@ -216,9 +227,25 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// 与客户端之间的连接断了，当时没有在转发 TCP
+    /// 解得开，但看不懂。密钥是对的，或者是把服务端发出的数据原样发了回来。
+    /// 两样都要有真实的流量才做得到，所以也不与扫描的人共用限量
+    pub fn malformed(&self) {
+        self.journal.counts.malformed.fetch_add(1, Relaxed);
+        if self.journal.verbose && self.journal.replays.take() {
+            log(format_args!(
+                "[{}] malformed: decrypted, but not a request we know",
+                self.peer
+            ));
+        }
+    }
+
+    /// 与客户端之间的连接不能再用，当时没有在转发 TCP
     pub fn lost(&self, error: &io::Error) {
-        self.write(format_args!("lost the client: {error}"));
+        if error.kind() == io::ErrorKind::InvalidData {
+            self.write(format_args!("bad data from the client: {error}"));
+        } else {
+            self.write(format_args!("lost the client: {error}"));
+        }
     }
 
     pub fn request<'b>(&'b self, target: &'b Target) -> Request<'b> {
@@ -238,6 +265,7 @@ impl<'a> Connection<'a> {
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            resolving: Mutex::default(),
             named: Mutex::default(),
         }
     }
@@ -300,7 +328,7 @@ impl Request<'_> {
         ));
     }
 
-    /// 目标回了第一段数据；`asked` 是什么时候把数据发给它的
+    /// 目标回了第一段数据；`asked` 是在那之前最后一次把数据发给它的时刻
     pub fn answered(&self, asked: Option<Instant>) {
         let Some(took) = asked.map(|asked| asked.elapsed()) else {
             return;
@@ -308,7 +336,7 @@ impl Request<'_> {
         if took >= SLOW_ANSWER {
             self.slow();
             self.connection.write(format_args!(
-                "{} slow to answer: {took:.1?} after the first data",
+                "{} slow to answer: {took:.1?} after the last data",
                 self.target
             ));
         }
@@ -357,6 +385,8 @@ pub struct Session<'a> {
     sent: AtomicU64,
     received: AtomicU64,
     dropped: AtomicU64,
+    /// 有包在等解析结果的目标，每个包一项
+    resolving: Mutex<Vec<Target>>,
     /// 已经说明过的目标
     named: Mutex<Vec<String>>,
 }
@@ -368,6 +398,23 @@ impl Session<'_> {
 
     pub fn received(&self) {
         self.received.fetch_add(1, Relaxed);
+    }
+
+    /// 本机的 UDP 端口出了问题，与客户端和目标都无关
+    pub fn failed(&self, error: &io::Error) {
+        self.connection
+            .write(format_args!("udp failed on this server: {error}"));
+    }
+
+    pub fn resolving(&self, target: &Target) {
+        lock(&self.resolving).push(target.clone());
+    }
+
+    pub fn resolved(&self, target: &Target) {
+        let mut resolving = lock(&self.resolving);
+        if let Some(at) = resolving.iter().position(|one| one == target) {
+            resolving.swap_remove(at);
+        }
     }
 
     /// 丢掉了一个包。每个目标只说明第一次，一直发不出去时不会刷屏
@@ -391,6 +438,9 @@ impl Session<'_> {
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
+        for target in std::mem::take(&mut *lock(&self.resolving)) {
+            self.dropped(&target, &"no answer from DNS before the session ended");
+        }
         let [sent, received, dropped] =
             [&self.sent, &self.received, &self.dropped].map(|count| count.load(Relaxed));
         if dropped > 0 || (sent > 0 && received == 0) {
@@ -431,7 +481,7 @@ mod tests {
         drop(connection.udp());
         let first = journal.summary();
         let want = "1 requests (0 slow, 0 not connected, 1 broken), 1 udp sessions, \
-                    0 connections without the key, 0 replayed; now 1 connections, ";
+                    0 connections without the key, 0 replayed, 0 malformed; now 1 connections, ";
         assert!(first.starts_with(want), "{first}");
         assert!(first.ends_with(" kB memory"), "{first}");
         drop(connection);

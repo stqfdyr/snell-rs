@@ -200,14 +200,14 @@ async fn first_request(
                 let record = inbound.bytes(range);
                 if Request::parse(record).is_none() {
                     // 把服务端发出的数据原样发回来，也能走到这里，所以要先于记盐检查
-                    connection.rejected(&"malformed request");
+                    connection.malformed();
                 } else if !lock(&shared.salts).insert(&salt) {
                     connection.replayed();
                 } else {
                     return Ok(record.to_vec());
                 }
             }
-            (Ok(Some(_)), _) => connection.rejected(&"malformed request"),
+            (Ok(Some(_)), _) => connection.malformed(),
             (Err(e), _) if e.kind() == ErrorKind::InvalidData => {
                 connection.rejected(&format_args!("authentication failed: {e}"));
             }
@@ -241,7 +241,7 @@ fn handshake_limit() -> Duration {
     Duration::from_millis(min + u64::from_le_bytes(raw) % (max - min))
 }
 
-/// 返回的错误都出在客户端这边；与目标有关的当场写进日志
+/// 返回的错误都出在客户端这边；与目标、与本机有关的当场写进日志
 async fn requests(
     mut record: Vec<u8>,
     inbound: &mut Inbound<'_>,

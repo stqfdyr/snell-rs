@@ -109,6 +109,9 @@ async fn reports_slow_targets() {
     let mut target = origin.accept().await;
     let parts = ["late.test", "slow to connect", "(dns 1.", "using 127.0.0.1"];
     server.logged(&parts).await;
+    // 客户端分两次发，慢的这段时间不能算在目标头上
+    sleep(Duration::from_millis(1500)).await;
+    client.send(b"late").await;
     sleep(Duration::from_millis(3100)).await;
     target.write_all(b"answer").await.unwrap();
     server.logged(&["late.test", "slow to answer: 3."]).await;
@@ -266,4 +269,78 @@ async fn names_replays_and_wrong_keys_at_once() {
     replay.write_all(&flight).await.unwrap();
     let peer = replay.local_addr().unwrap().to_string();
     server.logged(&[&peer, "replayed"]).await;
+}
+
+/// 一族说没有、另一族不回应时，不能说成域名没有地址
+#[tokio::test]
+async fn does_not_blame_the_name_when_dns_is_silent() {
+    let server = verbose(&dns().await).await;
+    let mut client = server.connect().await;
+    client.send(&connect(5, "half.test", 443)).await;
+    client.next_within(Duration::from_secs(12)).await;
+    server
+        .logged(&["half.test:443 not connected: no answer from DNS"])
+        .await;
+}
+
+/// 会话结束时还在等 DNS 的包也丢了，不能一声不吭
+#[tokio::test]
+async fn reports_udp_packets_still_waiting_for_dns() {
+    let server = verbose(&dns().await).await;
+    let (mut client, ..) = open_udp(&server).await;
+    for _ in 0..2 {
+        send_datagram(&mut client, &named_datagram("half.test", 53, b"x")).await;
+    }
+    sleep(Duration::from_millis(300)).await;
+    drop(client);
+    server
+        .logged(&["udp half.test:53 dropped: no answer from DNS"])
+        .await;
+    server
+        .logged(&["udp session ended", "0 packets up, 0 down, 2 dropped"])
+        .await;
+}
+
+/// 本机开不了 UDP 端口，不能说成客户端断了
+#[tokio::test]
+async fn admits_when_udp_fails_on_this_server() {
+    let mut logs = String::new();
+    // 每个会话占两个描述符。上限是单数还是双数，决定最后缺的是哪一个，所以都试
+    for files in [40, 41] {
+        let setup = Setup {
+            log: Log::Kept,
+            verbose: true,
+            files: Some(files),
+        };
+        let server = started("", setup).await;
+        let mut held = Vec::new();
+        for _ in 0..40 {
+            let mut client = server.connect().await;
+            client.send(&[1, 6, 0]).await;
+            held.push(client);
+            // 等它占好描述符，否则后来的连接会先把描述符用完
+            sleep(Duration::from_millis(10)).await;
+        }
+        logs += &server.log();
+    }
+    let failed = "udp failed on this server: Too many open files";
+    assert!(logs.contains(failed), "{logs}");
+    assert!(!logs.contains("lost the client"), "{logs}");
+}
+
+/// 解得开说明密钥没错，不能让人去查密钥
+#[tokio::test]
+async fn tells_malformed_requests_from_wrong_keys() {
+    let server = verbose("").await;
+    for only_an_end in [false, true] {
+        let mut client = server.connect().await;
+        if only_an_end {
+            client.end().await;
+        } else {
+            client.send(&[1, 9, 0]).await;
+        }
+        let peer = client.stream.local_addr().unwrap().to_string();
+        let line = server.logged(&[&peer]).await;
+        assert!(line.contains("malformed: decrypted"), "{line}");
+    }
 }
