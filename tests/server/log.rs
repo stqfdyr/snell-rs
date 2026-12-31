@@ -35,6 +35,14 @@ async fn says_why_a_target_was_not_reached() {
     server
         .logged(&["slow to connect to late.test", ": 1."])
         .await;
+    // 客户端没等到结果就走了，照样要写明是哪个网站、为什么
+    let mut client = server.connect().await;
+    client.send(&connect(5, "later.test", 1)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.stream.set_zero_linger().unwrap();
+    drop(client);
+    let line = "cannot connect to later.test:1: connection refused";
+    server.logged(&[line]).await;
 }
 
 #[tokio::test]
