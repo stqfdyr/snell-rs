@@ -40,7 +40,7 @@ const MAX_ADDRESSES: usize = 16;
 pub struct DialError {
     pub code: u8,
     pub message: &'static str,
-    /// 只写进日志的说明，比发给客户端的文字具体
+    /// 写进日志的原因，比发给客户端的文字具体
     detail: Option<String>,
 }
 
@@ -119,12 +119,7 @@ impl Dialer {
         self.routes.as_ref().is_none_or(outside)
     }
 
-    /// `looked_up` 记下查到第一个地址用了多久，失败时也有
-    pub async fn connect(
-        &self,
-        target: &Target,
-        looked_up: &mut Option<Duration>,
-    ) -> Result<TcpStream, DialError> {
+    pub async fn connect(&self, target: &Target) -> Result<TcpStream, DialError> {
         match &target.host {
             Host::Ip(ip) if !self.allows(*ip) => Err(DialError::FORBIDDEN),
             Host::Ip(ip) => {
@@ -132,19 +127,13 @@ impl Dialer {
                 let result = timeout(CONNECT_TIMEOUT, attempt).await;
                 Ok(result.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))?)
             }
-            Host::Name(name) => self.race(self.look_up(name)?, target.port, looked_up).await,
+            Host::Name(name) => self.race(self.look_up(name)?, target.port).await,
         }
     }
 
     /// 依次开始尝试各个地址，用最先连上的
-    async fn race(
-        &self,
-        mut found: Lookup<'_>,
-        port: u16,
-        looked_up: &mut Option<Duration>,
-    ) -> Result<TcpStream, DialError> {
-        let start = Instant::now();
-        let deadline = start + CONNECT_TIMEOUT;
+    async fn race(&self, mut found: Lookup<'_>, port: u16) -> Result<TcpStream, DialError> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut next_attempt = Instant::now();
         let mut running = JoinSet::new();
         let mut more = true;
@@ -165,16 +154,13 @@ impl Dialer {
                         next_attempt = Instant::now();
                     }
                 },
-                ip = next, if more => {
-                    looked_up.get_or_insert_with(|| start.elapsed());
-                    match ip {
-                        Some(ip) => {
-                            running.spawn(connect(SocketAddr::new(ip, port)));
-                            next_attempt = Instant::now() + NEXT_ATTEMPT;
-                        }
-                        None => more = false,
+                ip = next, if more => match ip {
+                    Some(ip) => {
+                        running.spawn(connect(SocketAddr::new(ip, port)));
+                        next_attempt = Instant::now() + NEXT_ATTEMPT;
                     }
-                }
+                    None => more = false,
+                },
                 () = sleep_until(deadline) => {
                     if !running.is_empty() {
                         failure.get_or_insert(ErrorKind::TimedOut.into());
@@ -260,7 +246,7 @@ struct Lookup<'a> {
     patience: Option<Instant>,
     /// 域名有地址，不管允不允许访问
     exists: bool,
-    /// 查询为什么没有结果。两族都没有时，留更能说明问题的那个
+    /// 查询失败的原因。两族都失败时，留更能说明问题的那个
     trouble: Option<NetError>,
 }
 
@@ -316,13 +302,10 @@ impl Lookup<'_> {
         }
         let detail = match &self.trouble {
             Some(e) if e.is_nx_domain() => "no such name".into(),
-            // 一族说没有，另一族到时限还没有回应：不能断定这个域名没有地址
-            Some(e) if e.is_no_records_found() && self.running.is_empty() => {
-                "the name has no address".into()
-            }
-            Some(e) if e.is_no_records_found() => "no answer from DNS".into(),
-            Some(e) => format!("DNS failed: {e}"),
-            None => "no answer from DNS".into(),
+            Some(e) if !e.is_no_records_found() => format!("DNS failed: {e}"),
+            // 一族说没有、另一族还没回应时，不能断定这个域名没有地址
+            Some(_) if self.running.is_empty() => "the name has no address".into(),
+            _ => "no answer from DNS".into(),
         };
         DialError {
             detail: Some(detail),

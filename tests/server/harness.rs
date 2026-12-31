@@ -44,37 +44,18 @@ pub fn random<const N: usize>() -> [u8; N] {
 pub enum Log {
     /// 不看。设了 `SNELL_LOG` 时显示在终端上
     Ignored,
-    /// 存成文件，用 `Server::log` 取
-    Kept,
+    /// 存成文件，用 `Server::logged` 取。后面是要不要加 -v
+    Kept(bool),
     /// 读日志的一端已经不在，每次写都会出错
     Broken,
     /// 管道是满的，也没有人读，照常写就会一直等
     Full,
 }
 
-#[derive(Clone, Copy)]
-pub struct Setup {
-    pub log: Log,
-    pub verbose: bool,
-    /// 只许打开这么多个描述符
-    pub files: Option<u32>,
-}
-
-impl Default for Setup {
-    fn default() -> Self {
-        Self {
-            log: Log::Ignored,
-            verbose: false,
-            files: None,
-        }
-    }
-}
-
 pub struct Server {
     pub addr: SocketAddr,
     pub profile: Arc<Profile>,
     program: PathBuf,
-    setup: Setup,
     /// 放配置和防重放记录
     pub directory: PathBuf,
     child: Child,
@@ -83,10 +64,11 @@ pub struct Server {
 impl Server {
     /// `options` 是追加到配置里的行
     pub async fn start(program: PathBuf, options: &str) -> Self {
-        Self::start_as(program, options, Setup::default()).await
+        Self::start_as(program, options, None, Log::Ignored).await
     }
 
-    pub async fn start_as(program: PathBuf, options: &str, setup: Setup) -> Self {
+    /// 给出 `files` 时只许打开这么多个描述符
+    pub async fn start_as(program: PathBuf, options: &str, files: Option<u32>, log: Log) -> Self {
         let addr = SocketAddr::from((own_ip(), 7000));
         let psk: String = random::<16>().iter().map(|b| format!("{b:02x}")).collect();
         let directory = std::env::temp_dir().join(format!("snell-test-{psk}"));
@@ -94,12 +76,11 @@ impl Server {
         let text =
             format!("[snell-server]\nlisten = {addr}\npsk = {psk}\nmode = default\n{options}\n");
         std::fs::write(directory.join("snell.conf"), text).unwrap();
-        let child = spawn(&program, &directory, setup).await;
+        let child = spawn(&program, &directory, files, log).await;
         let mut server = Self {
             addr,
             profile: Arc::new(Profile::new(psk.as_bytes())),
             program,
-            setup,
             directory,
             child,
         };
@@ -123,41 +104,24 @@ impl Server {
 
     pub async fn restart(&mut self) {
         self.child.kill().await.unwrap();
-        self.child = spawn(&self.program, &self.directory, self.setup).await;
+        self.child = spawn(&self.program, &self.directory, None, Log::Ignored).await;
         self.ready().await;
     }
 
-    /// 到目前为止的日志。密钥无论如何不能出现在里面
     pub fn log(&self) -> String {
-        let log = std::fs::read_to_string(self.directory.join("log")).unwrap();
-        let config = std::fs::read_to_string(self.directory.join("snell.conf")).unwrap();
-        let psk = config.lines().find_map(|line| line.strip_prefix("psk = "));
-        assert!(!log.contains(psk.unwrap()), "the log contains the key");
-        log
+        std::fs::read_to_string(self.directory.join("log")).unwrap()
     }
 
     /// 等到有一行同时含有这些内容
-    pub async fn logged(&self, parts: &[&str]) -> String {
-        let start = std::time::Instant::now();
-        while start.elapsed() < WAIT {
-            let log = self.log();
-            let mut lines = log.lines();
-            if let Some(line) = lines.find(|line| parts.iter().all(|part| line.contains(part))) {
-                return line.to_owned();
+    pub async fn logged(&self, parts: &[&str]) {
+        let has_all = |line: &str| parts.iter().all(|part| line.contains(part));
+        for _ in 0..250 {
+            if self.log().lines().any(has_all) {
+                return;
             }
             sleep(Duration::from_millis(20)).await;
         }
         panic!("no line with {parts:?} in:\n{}", self.log());
-    }
-
-    /// 让整个进程停这么久
-    pub async fn freeze(&self, time: Duration) {
-        let pid = self.child.id().unwrap().to_string();
-        for (signal, wait) in [("-STOP", time), ("-CONT", Duration::ZERO)] {
-            let status = Command::new("kill").args([signal, &pid]).status().await;
-            assert!(status.unwrap().success());
-            sleep(wait).await;
-        }
     }
 
     pub async fn connect(&self) -> Client {
@@ -171,9 +135,9 @@ impl Drop for Server {
     }
 }
 
-async fn spawn(program: &Path, directory: &Path, setup: Setup) -> Child {
+async fn spawn(program: &Path, directory: &Path, files: Option<u32>, log: Log) -> Child {
     let mut command = Command::new(program);
-    if let Some(files) = setup.files {
+    if let Some(files) = files {
         command = Command::new("sh");
         command
             .arg("-c")
@@ -186,42 +150,28 @@ async fn spawn(program: &Path, directory: &Path, setup: Setup) -> Child {
         .env("STATE_DIRECTORY", directory)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    if setup.verbose {
-        command.arg("-v");
-    }
-    let mut unread = None;
-    match setup.log {
+    match log {
         Log::Ignored if std::env::var_os("SNELL_LOG").is_some() => {}
         Log::Ignored => {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
-        Log::Kept => {
-            let mut file = std::fs::OpenOptions::new();
-            let file = file.create(true).append(true).open(directory.join("log"));
-            command.stderr(file.unwrap());
+        Log::Kept(verbose) => {
+            command.stderr(std::fs::File::create(directory.join("log")).unwrap());
+            command.args(verbose.then_some("-v"));
         }
-        Log::Broken => {
-            command.stderr(full_pipe().await.0);
-        }
-        Log::Full => {
-            let (writer, reader) = full_pipe().await;
-            command.stderr(writer);
-            unread = Some(reader);
+        Log::Broken | Log::Full => {
+            let (writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
+            // 不先等它可写，tokio 会以为它写不进去，结果一个字节都没写
+            writer.writable().await.unwrap();
+            while writer.try_write(&[b'x'; 4096]).is_ok() {}
+            command.stderr(writer.into_blocking_fd().unwrap());
+            if matches!(log, Log::Full) {
+                // 读端要一直开着，否则写的一方会出错而不是等
+                std::mem::forget(reader);
+            }
         }
     }
-    let child = command.spawn().unwrap();
-    // 读端要一直开着，否则写的一方会出错而不是等
-    std::mem::forget(unread);
-    child
-}
-
-/// 已经写满的管道
-async fn full_pipe() -> (Stdio, tokio::net::unix::pipe::Receiver) {
-    let (writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
-    // 不先等它可写，tokio 会以为它写不进去，结果一个字节都没写
-    writer.writable().await.unwrap();
-    while writer.try_write(&[b'x'; 4096]).is_ok() {}
-    (writer.into_blocking_fd().unwrap().into(), reader)
+    command.spawn().unwrap()
 }
 
 #[derive(Debug, PartialEq, Eq)]

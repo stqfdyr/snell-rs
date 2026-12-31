@@ -7,7 +7,7 @@ pub mod config;
 mod dial;
 mod handshake;
 mod inbound;
-mod journal;
+mod log;
 pub mod proto;
 mod relay;
 mod server;

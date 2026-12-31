@@ -4,7 +4,6 @@ use crate::{
     buffer::Buffer,
     dial::{DialError, Dialer},
     inbound::Inbound,
-    journal::Session,
     lock,
     proto::{Datagram, Event, Host, REPLY_TUNNEL, Target, datagram_source},
     relay::Outbound,
@@ -14,7 +13,7 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -37,16 +36,9 @@ pub async fn serve(
     inbound: &mut Inbound<'_>,
     client: &mut Outbound<'_>,
     dialer: &Arc<Dialer>,
-    session: &Session<'_>,
 ) -> io::Result<()> {
     client.send(&[REPLY_TUNNEL]).await?;
-    let (socket, dual) = match bind() {
-        Ok(bound) => bound,
-        Err(e) => {
-            session.failed(&e);
-            return Ok(());
-        }
-    };
+    let (socket, dual) = bind()?;
     let last = std::sync::Mutex::new(Instant::now());
     let active = || *lock(&last) = Instant::now();
     let idle = async {
@@ -58,10 +50,16 @@ pub async fn serve(
             sleep_until(deadline).await;
         }
     };
-    tokio::select! {
-        result = to_targets(inbound, &socket, dual, dialer, session, active) => result,
-        result = to_client(client, &socket, session, active) => result,
+    // 第一个没发出去的包是为什么
+    let lost = OnceLock::new();
+    let result = tokio::select! {
+        result = to_targets(inbound, &socket, dual, dialer, &lost, active) => result,
+        result = to_client(client, &socket, active) => result,
         () = idle => Ok(()),
+    };
+    match lost.into_inner() {
+        Some(why) => Err(io::Error::other(why)),
+        None => result,
     }
 }
 
@@ -86,14 +84,17 @@ async fn to_targets(
     socket: &UdpSocket,
     dual: bool,
     dialer: &Arc<Dialer>,
-    session: &Session<'_>,
+    lost: &OnceLock<String>,
     active: impl Fn(),
 ) -> io::Result<()> {
     // 每个目标只判断或解析一次，同一会话里不换地址；None 表示不许访问
     let mut known: HashMap<Target, Option<SocketAddr>> = HashMap::new();
     let mut resolving = JoinSet::new();
+    let failed = |target: &Target, why: DialError| {
+        lost.get_or_init(|| format!("udp to {target} failed: {why}"));
+    };
     loop {
-        tokio::select! {
+        let (target, address, payload) = tokio::select! {
             event = inbound.next() => {
                 let Some(Event::Data(range)) = event? else { return Ok(()) };
                 let Some(Datagram { target, payload }) = Datagram::parse(inbound.bytes(range)) else {
@@ -105,34 +106,36 @@ async fn to_targets(
                     Host::Name(_) => None,
                 });
                 if let Some(address) = address {
-                    send(socket, dual, &target, address, payload, session).await;
+                    if let Err(e) = send(socket, dual, address, payload).await {
+                        failed(&target, e);
+                    }
                     remember(&mut known, target, address);
                 } else if resolving.len() < MAX_RESOLVING {
-                    session.resolving(&target);
                     let (dialer, payload) = (dialer.clone(), payload.to_vec());
                     resolving.spawn(async move {
                         let found = dialer.resolve(&target).await;
                         (target, found, payload)
                     });
-                } else {
-                    session.dropped(&target, &"too many names being looked up");
                 }
+                continue;
             }
             Some(Ok((target, found, payload))) = resolving.join_next() => {
-                session.resolved(&target);
                 let address = match found {
                     Ok(address) => Some(address),
                     Err(DialError::FORBIDDEN) => None,
                     // 解析失败可能只是一时的，不记住，下一个包再试
                     Err(e) => {
-                        session.dropped(&target, &e);
+                        failed(&target, e);
                         continue;
                     }
                 };
-                send(socket, dual, &target, address, &payload, session).await;
-                remember(&mut known, target, address);
+                (target, address, payload)
             }
+        };
+        if let Err(e) = send(socket, dual, address, &payload).await {
+            failed(&target, e);
         }
+        remember(&mut known, target, address);
     }
 }
 
@@ -151,28 +154,21 @@ fn remember(
 async fn send(
     socket: &UdpSocket,
     dual: bool,
-    target: &Target,
-    address: Option<SocketAddr>,
+    target: Option<SocketAddr>,
     payload: &[u8],
-    session: &Session<'_>,
-) {
-    let Some(mut address) = address else {
-        return session.dropped(target, &DialError::FORBIDDEN);
-    };
-    if let (IpAddr::V4(ip), true) = (address.ip(), dual) {
-        address.set_ip(ip.to_ipv6_mapped().into());
+) -> Result<(), DialError> {
+    let mut target = target.ok_or(DialError::FORBIDDEN)?;
+    if let (IpAddr::V4(ip), true) = (target.ip(), dual) {
+        target.set_ip(ip.to_ipv6_mapped().into());
     }
-    match socket.send_to(payload, address).await {
-        Ok(_) => session.sent(),
-        Err(e) => session.dropped(target, &e),
-    }
+    socket.send_to(payload, target).await?;
+    Ok(())
 }
 
 /// 任何地址发来的包都转给客户端，打洞和游戏联机要靠这个
 async fn to_client(
     client: &mut Outbound<'_>,
     socket: &UdpSocket,
-    session: &Session<'_>,
     active: impl Fn(),
 ) -> io::Result<()> {
     loop {
@@ -182,23 +178,17 @@ async fn to_client(
         while out.len() < FLUSH {
             let space = packet.spare(MAX_DATAGRAM);
             match socket.try_recv_from(space) {
-                Ok((len, from)) => {
-                    let source = datagram_source(from);
+                Ok((len, source)) => {
+                    let source = datagram_source(source);
                     // 长度字段只有 16 位，IPv6 的包加上来源地址可能超出
                     if source.len() + len <= MAX_DATAGRAM {
                         client
                             .encoder()
                             .datagram(&source, &space[..len], now, &mut out);
-                        session.received();
-                    } else {
-                        session.dropped(&from, &"answer too large for the protocol");
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    session.failed(&e);
-                    return Ok(());
-                }
+                Err(e) => return Err(e),
             }
         }
         drop(packet);

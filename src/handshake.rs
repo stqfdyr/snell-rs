@@ -1,6 +1,6 @@
 //! 对付没有密钥的人：重放、占着连接不说话、探测。
 
-use crate::{journal::log, lock, proto::SALT_LEN};
+use crate::{lock, log::log, proto::SALT_LEN};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},

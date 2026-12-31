@@ -301,21 +301,13 @@ async fn udp_recovers_after_a_dns_failure() {
     panic!("still failing after the DNS server recovered");
 }
 
-fn limited(files: u32) -> Setup {
-    Setup {
-        files: Some(files),
-        log: Log::Broken,
-        ..Setup::default()
-    }
-}
-
 /// 描述符用完、日志又写不出去，过后照样收新连接
 ///
 /// 官方：没有对照过
 #[tokio::test]
 async fn survives_running_out_of_files_without_a_log_reader() {
     let program = PathBuf::from(env!("CARGO_BIN_EXE_snell-rs"));
-    let server = Server::start_as(program, "allow-private = true", limited(40)).await;
+    let server = Server::start_as(program, "allow-private = true", Some(40), Log::Broken).await;
     let origin = Origin::new().await;
     let mut held = Vec::new();
     for _ in 0..200 {
@@ -370,7 +362,7 @@ async fn own_public_addresses_are_refused() {
     }
 
     let program = PathBuf::from(env!("CARGO_BIN_EXE_snell-rs"));
-    let server = Server::start_as(program, "", limited(60)).await;
+    let server = Server::start_as(program, "", Some(60), Log::Broken).await;
     let own = UdpSocket::bind("203.0.113.10:0").await.unwrap();
     let port = own.local_addr().unwrap().port().to_be_bytes();
     let (mut client, ..) = open_udp(&server).await;

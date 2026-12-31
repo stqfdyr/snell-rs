@@ -45,32 +45,20 @@ Fast Open also needs `sysctl net.ipv4.tcp_fastopen=3`.
 
 ## Log
 
-Everything goes to standard error: `journalctl -u snell-rs` with the systemd
-unit. By default only the state of the server itself is logged, never clients or
-targets. With `-v` every request that failed or was slow gets one line, **which
-names the site**; requests that went well are never logged.
+Problems of the server itself always go to standard error. With `-v`, so does
+one line for every request that failed or took over a second to connect, which
+**names the site**. Requests that went well are never logged.
 
-| Line | Look at |
-|---|---|
-| `site:443 not connected: … after 10.0s (dns 3.1ms)` | The site, or DNS if the reason says so |
-| `site:443 slow to connect: 1.2s (dns 1.1s), using 192.0.2.1` | DNS if it took most of the time, otherwise the route to that address |
-| `site:443 slow to answer: 4.2s after the last data` | The site, or the route to it |
-| `site:443 broken: target side: …` | The site closed or lost the connection |
-| `site:443 broken: client side: …` | The client, or the line between it and the server |
-| `site:443 broken: target closed without answering …` | The site, or a client that gave up waiting |
-| `bad data from the client: …` | A broken client, or someone changing the data on its way |
-| `lost the client: …` | The client's network changed or went away while the connection was idle |
-| `udp site:443 dropped: …`, `udp session ended …` | UDP that could not be sent, or got no answer |
-| `udp failed on this server: …` | The server, for example out of file descriptors |
-| `no valid key: authentication failed …` | Scanners, or a client with the wrong key |
-| `no valid key: closed before …`, `did not authenticate in time` | Scanners, or a client that opened a connection without using it |
-| `malformed: …` | The key is right: a client that speaks another version, or someone sending recorded data back |
-| `replayed: …` | Someone recorded a real connection and sent it again. Refused, and the target is not contacted |
-| `the server or the machine was stuck for 0.4s` | The server: everything waited that long |
-| `last hour: 812 requests (3 slow, …) …` | Whether failures are rare, and whether memory grows |
+```
+[client] cannot connect to site.example:443: no such name, after 3.1ms
+[client] slow to connect to site.example:443: 1.2s
+[client] site.example:443 broke: target side: Connection reset by peer (os error 104), 517 bytes up, 0 down, after 80.2ms
+[client] udp to site.example:443 failed: no such name
+[client] refused: replay of an earlier connection
+```
 
-Lines about one connection start with the same `[address:port]`. A line speed
-that is merely low is not logged; `ss -ti` shows it while it lasts.
+"target side" is the site or the way to it, "client side" the client or the way
+to it. "refused" lines are scanners, a wrong key, or an attack.
 
 ## Build and test
 

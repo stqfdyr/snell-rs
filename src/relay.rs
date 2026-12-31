@@ -4,8 +4,6 @@ use crate::{
     buffer::{Buffer, READ_SIZE, take_turns},
     dial::DialError,
     inbound::Inbound,
-    journal::{Request, Side},
-    lock,
     proto::{Encoder, Event, Plan, Profile, REPLY_TUNNEL, SALT_LEN, error_reply},
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -15,7 +13,7 @@ use std::{
     ops::Range,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     task::{Poll, ready},
@@ -104,54 +102,57 @@ impl<'a> Outbound<'a> {
 }
 
 /// 一个请求为什么不再继续
-enum Stop {
+pub enum Stop {
     /// 已按协议了结，只是这条连接不能再用
     Done,
-    Failed(Side, io::Error),
+    Failed(io::Error),
 }
 
-/// 用 `?` 传出来的都是客户端这边的错误，目标那边的逐处写明
 impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
-        Self::Failed(Side::Client, error)
+        Self::Failed(error)
     }
 }
 
-/// 转发一个请求的数据，直到两个方向都结束。返回这条连接还能不能接着用
+/// 转发一个请求的数据，直到两个方向都结束。成功表示这条连接还能接着用
 pub async fn relay(
     inbound: &mut Inbound<'_>,
     outbound: &mut Outbound<'_>,
     mut target: TcpStream,
     early: Vec<u8>,
     reuse: bool,
-    request: &Request<'_>,
-) -> bool {
+) -> Result<(), Stop> {
     let progress = Progress::default();
     let (from_target, to_target) = target.split();
-    let result = tokio::select! {
+    let mut result = tokio::select! {
         result = async {
             tokio::try_join!(
                 upload(inbound, to_target, early, &progress),
-                download(from_target, outbound, reuse, &progress, request),
+                download(from_target, outbound, reuse, &progress),
             )
         } => result.map(|_| ()),
-        stop = progress.stalled() => Err(stop),
+        error = progress.stalled() => Err(error.into()),
     };
-    let [up, down] = [&progress.up, &progress.down].map(|count| count.load(Relaxed));
-    match result {
-        Ok(()) => return true,
-        // 没发过数据的多半是浏览器预先建好、没用上的连接，不算异常
-        Err(Stop::Done) if up > 0 && down == 0 => request.unanswered(up),
-        Err(Stop::Done) => {}
-        Err(Stop::Failed(side, error)) => {
-            request.failed(side, &error, up, down);
-            if !progress.uploaded.load(Relaxed) {
-                // 上传没有完整结束：让目标看到连接被重置，不能当成正常结束
-                let _ = target.set_zero_linger();
-            }
-        }
+    if matches!(result, Err(Stop::Failed(_))) && !progress.uploaded.load(Relaxed) {
+        // 上传没有完整结束：让目标看到连接被重置，不能当成正常结束
+        let _ = target.set_zero_linger();
     }
-    false
+    let [up, down] = [&progress.up, &progress.down].map(|count| count.load(Relaxed));
+    // 没发过数据的多半是浏览器预先建好、没用上的连接，不算异常
+    if matches!(result, Err(Stop::Done)) && up > 0 && down == 0 {
+        result = Err(io::Error::other("target closed without answering").into());
+    }
+    result.map_err(|stop| match stop {
+        Stop::Failed(e) => {
+            Stop::Failed(io::Error::other(format!("{e}, {up} bytes up, {down} down")))
+        }
+        Stop::Done => stop,
+    })
+}
+
+/// 写明是哪一边出的错
+fn at(side: &str, error: io::Error) -> Stop {
+    Stop::Failed(io::Error::other(format!("{side} side: {error}")))
 }
 
 /// 两个方向共用的状态
@@ -168,12 +169,6 @@ struct Progress {
     /// 发给目标、发给客户端的字节数
     up: AtomicU64,
     down: AtomicU64,
-    /// 目标回应之前，最后一次把数据发给它的时刻。只记第一次的话，
-    /// 客户端慢慢上传的时间会算到目标头上
-    asked: Mutex<Option<tokio::time::Instant>>,
-    /// 正在等客户端、等目标收下数据
-    to_client: AtomicBool,
-    to_target: AtomicBool,
 }
 
 impl Progress {
@@ -189,21 +184,16 @@ impl Progress {
     /// 记下写目标的结果，返回是否成功
     fn wrote(&self, len: usize, result: &io::Result<()>) -> bool {
         match result {
-            Ok(()) if len > 0 => {
-                add(&self.up, len);
-                if self.down.load(Relaxed) == 0 {
-                    *lock(&self.asked) = Some(tokio::time::Instant::now());
-                }
-            }
+            Ok(()) => add(&self.up, len),
             Err(e) if e.kind() == ErrorKind::ConnectionReset => {
                 self.target_reset.store(true, Relaxed);
             }
-            _ => {}
+            Err(_) => {}
         }
         result.is_ok()
     }
 
-    async fn stalled(&self) -> Stop {
+    async fn stalled(&self) -> io::Error {
         let (mut before, mut quiet) = (0, 0);
         while quiet < QUIET_CHECKS {
             sleep(QUIET_CHECK).await;
@@ -212,15 +202,7 @@ impl Progress {
             quiet = if is_quiet { quiet + 1 } else { 0 };
             before = moves;
         }
-        // 剩下的那个方向卡在哪一头：没有数据来，还是对方不收
-        let side = match self.uploaded.load(Relaxed) {
-            true if self.to_client.load(Relaxed) => Side::Client,
-            true => Side::Target,
-            false if self.to_target.load(Relaxed) => Side::Target,
-            false => Side::Client,
-        };
-        let error = io::Error::new(ErrorKind::TimedOut, "silent since the other side finished");
-        Stop::Failed(side, error)
+        io::Error::new(ErrorKind::TimedOut, "half-closed connection went idle")
     }
 }
 
@@ -236,16 +218,14 @@ async fn upload(
     progress: &Progress,
 ) -> Result<(), Stop> {
     // 目标不再收数据时，它发来的内容可能还没转完，所以不算出错，只是把后面的丢掉
-    progress.to_target.store(true, Relaxed);
     let mut open = progress.wrote(early.len(), &target.write_all(&early).await);
-    progress.to_target.store(false, Relaxed);
     drop(early);
     loop {
         let mut batch = Batch::default();
         let last = loop {
             match inbound
                 .decode()
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?
+                .map_err(|e| at("client", io::Error::other(e)))?
             {
                 Some(Event::Data(range)) => {
                     if batch.push(range) {
@@ -256,18 +236,16 @@ async fn upload(
                 None => break Some(false),
             }
         };
-        let len = batch.len();
-        progress.to_target.store(true, Relaxed);
+        let len = batch.ranges.iter().map(ExactSizeIterator::len).sum();
         open = open && progress.wrote(len, &batch.send(&mut target, inbound).await);
-        progress.to_target.store(false, Relaxed);
         let ended = match last {
             Some(true) => true,
             // 没有结束记录就断开：对命令 1 这是正常情形，所以仍当作结束，
             // 除非断在一条记录中间
             Some(false) => {
-                let closed = inbound.fill().await? == 0;
+                let closed = inbound.fill().await.map_err(|e| at("client", e))? == 0;
                 if closed && inbound.is_mid_record() {
-                    return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
+                    return Err(at("client", ErrorKind::UnexpectedEof.into()));
                 }
                 closed
             }
@@ -298,11 +276,6 @@ impl Batch {
         self.ranges[self.count] = range;
         self.count += 1;
         self.count == BATCH
-    }
-
-    fn len(&self) -> usize {
-        let ranges = &self.ranges[..self.count];
-        ranges.iter().map(ExactSizeIterator::len).sum()
     }
 
     /// 合并成尽量少的系统调用发出
@@ -339,7 +312,6 @@ async fn download(
     client: &mut Outbound<'_>,
     reuse: bool,
     progress: &Progress,
-    request: &Request<'_>,
 ) -> Result<(), Stop> {
     // 应答字节与第一段数据合在一条记录里
     let mut head: &[u8] = &[REPLY_TUNNEL];
@@ -367,15 +339,15 @@ async fn download(
             Err(e) if started => {
                 // 命令 5 不发结束记录就断开已足以说明；命令 1 平时也没有结束记录
                 if !reuse {
-                    let _ = client.cut_off().await;
+                    client.cut_off().await?;
                 }
-                return Err(Stop::Failed(Side::Target, e));
+                return Err(at("target", e));
             }
             Err(e) => {
                 let reason = DialError::from(io::Error::from(e.kind()));
                 let reply = error_reply(reason.code, reason.message);
-                let _ = client.send(&reply).await;
-                return Err(Stop::Failed(Side::Target, e));
+                client.send(&reply).await?;
+                return Err(at("target", e));
             }
         };
         if len == 0 {
@@ -396,12 +368,7 @@ async fn download(
             return Err(Stop::Done);
         }
         progress.moved();
-        if !started {
-            request.answered(*lock(&progress.asked));
-        }
-        progress.to_client.store(true, Relaxed);
-        client.write(&out).await?;
-        progress.to_client.store(false, Relaxed);
+        client.write(&out).await.map_err(|e| at("client", e))?;
         add(&progress.down, len);
         head = &[];
         busy = len >= READ_SIZE / 2;
@@ -479,31 +446,6 @@ mod tests {
         }
         let quiet = start.elapsed() - HOUR * 11 / 2;
         assert!(quiet > HOUR - Duration::from_secs(20) && quiet < HOUR * 11 / 10);
-    }
-
-    /// 一方不收数据时，不能怪另一方不发
-    #[tokio::test(start_paused = true)]
-    async fn silence_is_blamed_on_the_side_that_causes_it() {
-        for (uploaded, blocked, want) in [
-            (true, false, Side::Target),
-            (true, true, Side::Client),
-            (false, false, Side::Client),
-            (false, true, Side::Target),
-        ] {
-            let progress = Progress::default();
-            progress.half_close();
-            progress.uploaded.store(uploaded, Relaxed);
-            let writing = if uploaded {
-                &progress.to_client
-            } else {
-                &progress.to_target
-            };
-            writing.store(blocked, Relaxed);
-            let Stop::Failed(side, _) = progress.stalled().await else {
-                panic!("not reported")
-            };
-            assert_eq!(side, want, "uploaded {uploaded}, blocked {blocked}");
-        }
     }
 
     #[tokio::test(start_paused = true)]

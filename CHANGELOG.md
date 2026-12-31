@@ -2,13 +2,11 @@
 
 ## 0.2.0
 
-- `-v` now tells what went wrong: the target, which side broke the connection,
-  how long it took and how much was transferred. New: slow connections and
-  answers, targets that close without answering, lost UDP packets, moments when
-  the server was stuck, and an hourly summary. See "Log" in the README.
-- Logging can no longer stall the server when nobody reads the log, and
-  scanners cannot flood it.
-- The version is logged on start.
+- `-v` tells what went wrong: the site, which side broke the connection, why,
+  after how long and how much was transferred. Slow connections, sites that close
+  without answering and UDP that could not be sent are logged too.
+- Logging can no longer stall the server when nobody reads the log, and scanners
+  cannot flood it.
 
 ## 0.1.0
 
