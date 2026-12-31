@@ -28,6 +28,7 @@ const SLOW_ANSWER: Duration = Duration::from_secs(3);
 /// 日志也不会很快轮换掉
 const CLIENT_LINES: u64 = 60;
 const STRANGER_LINES: u64 = 5;
+const REPLAY_LINES: u64 = 5;
 const STUCK_LINES: u64 = 5;
 /// 多久看一次服务有没有卡住，晚了多久算卡住
 const CHECK: Duration = Duration::from_millis(100);
@@ -79,12 +80,14 @@ struct Counts {
     unreachable: AtomicU64,
     broken: AtomicU64,
     strangers: AtomicU64,
+    replays: AtomicU64,
 }
 
 pub struct Journal {
     verbose: bool,
     clients: Quota,
     strangers: Quota,
+    replays: Quota,
     counts: Counts,
     open: AtomicU64,
 }
@@ -95,6 +98,7 @@ impl Journal {
             verbose,
             clients: Quota::new(CLIENT_LINES),
             strangers: Quota::new(STRANGER_LINES),
+            replays: Quota::new(REPLAY_LINES),
             counts: Counts::default(),
             open: AtomicU64::new(0),
         }
@@ -131,6 +135,7 @@ impl Journal {
                 for (quota, whom) in [
                     (&self.clients, "clients"),
                     (&self.strangers, "connections without the key"),
+                    (&self.replays, "replayed connections"),
                     (&stuck, "being stuck"),
                 ] {
                     let left_out = quota.renew();
@@ -149,18 +154,19 @@ impl Journal {
     /// 有了总数，才知道出错的算多还是少
     fn summary(&self) -> String {
         let counts = &self.counts;
-        let [requests, udp, slow, unreachable, broken, strangers] = [
+        let [requests, udp, slow, unreachable, broken, strangers, replays] = [
             &counts.requests,
             &counts.udp,
             &counts.slow,
             &counts.unreachable,
             &counts.broken,
             &counts.strangers,
+            &counts.replays,
         ]
         .map(|count| count.swap(0, Relaxed));
         format!(
             "{requests} requests ({slow} slow, {unreachable} not connected, \
-             {broken} broken), {udp} udp sessions, {strangers} connections without the key; \
+             {broken} broken), {udp} udp sessions, {strangers} connections without the key, {replays} replayed; \
              now {} connections, {} memory",
             self.open.load(Relaxed),
             memory().as_deref().unwrap_or("unknown"),
@@ -191,10 +197,22 @@ impl Drop for Connection<'_> {
 
 impl<'a> Connection<'a> {
     /// 没能证明自己有密钥
-    pub fn rejected(&self, error: &io::Error) {
+    pub fn rejected(&self, why: &dyn Display) {
         self.journal.counts.strangers.fetch_add(1, Relaxed);
         if self.journal.verbose && self.journal.strangers.take() {
-            log(format_args!("[{}] no valid key: {error}", self.peer));
+            log(format_args!("[{}] no valid key: {why}", self.peer));
+        }
+    }
+
+    /// 有人把截获的连接原样重发。扫描的人造不出来，说明有人盯上了，
+    /// 所以单独限量，不会被普通扫描挤掉
+    pub fn replayed(&self) {
+        self.journal.counts.replays.fetch_add(1, Relaxed);
+        if self.journal.verbose && self.journal.replays.take() {
+            log(format_args!(
+                "[{}] replayed: this connection was made before, refused",
+                self.peer
+            ));
         }
     }
 
@@ -413,7 +431,7 @@ mod tests {
         drop(connection.udp());
         let first = journal.summary();
         let want = "1 requests (0 slow, 0 not connected, 1 broken), 1 udp sessions, \
-                    0 connections without the key; now 1 connections, ";
+                    0 connections without the key, 0 replayed; now 1 connections, ";
         assert!(first.starts_with(want), "{first}");
         assert!(first.ends_with(" kB memory"), "{first}");
         drop(connection);

@@ -244,3 +244,26 @@ async fn keeps_working_when_nobody_reads_the_log() {
         drop(origin.open(&mut server.connect().await, 5).await);
     }
 }
+
+/// 认出重放和错误的密钥时马上写，不等对方断开；扫描的人再多也挤不掉重放
+#[tokio::test]
+async fn names_replays_and_wrong_keys_at_once() {
+    let (server, origin) = (verbose("allow-private = true").await, Origin::new().await);
+    let flight = server.connect().await.encode(&origin.request(5, b"early"));
+    let mut open = Vec::new();
+    for bytes in [&flight[..], &random::<2000>()] {
+        let mut stream = TcpStream::connect(server.addr).await.unwrap();
+        stream.write_all(bytes).await.unwrap();
+        open.push(stream);
+    }
+    server
+        .logged(&["no valid key: authentication failed"])
+        .await;
+    for _ in 0..20 {
+        drop(TcpStream::connect(server.addr).await.unwrap());
+    }
+    let mut replay = TcpStream::connect(server.addr).await.unwrap();
+    replay.write_all(&flight).await.unwrap();
+    let peer = replay.local_addr().unwrap().to_string();
+    server.logged(&[&peer, "replayed"]).await;
+}

@@ -60,7 +60,9 @@ names the site**; requests that went well are never logged.
 | `site:443 broken: target closed without answering …` | The site, or a client that gave up waiting |
 | `lost the client: …` | The client's network changed or went away while the connection was idle |
 | `udp site:443 dropped: …`, `udp session ended …` | UDP that could not be sent, or got no answer |
-| `no valid key: …` | Scanners, or a client with the wrong key |
+| `no valid key: authentication failed …` | Scanners, or a client with the wrong key |
+| `no valid key: closed before …`, `did not authenticate in time` | Scanners, or a client that opened a connection without using it |
+| `replayed: …` | Someone recorded a real connection and sent it again. Refused, and the target is not contacted |
 | `the server or the machine was stuck for 0.4s` | The server: everything waited that long |
 | `last hour: 812 requests (3 slow, …) …` | Whether failures are rare, and whether memory grows |
 

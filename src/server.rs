@@ -163,9 +163,8 @@ async fn serve(mut stream: TcpStream, shared: &Shared, connection: &Connection<'
     let (reader, writer) = stream.split();
     let mut inbound = Inbound::new(reader, Decoder::new(shared.profile.clone()));
     let mut outbound = Outbound::new(writer, shared.profile.clone());
-    let first = match first_request(&mut inbound, shared).await {
-        Ok(first) => first,
-        Err(e) => return connection.rejected(&e),
+    let Some(first) = first_request(&mut inbound, shared, connection).await else {
+        return;
     };
     if let Err(e) = requests(first, &mut inbound, &mut outbound, shared, connection).await {
         connection.lost(&e);
@@ -177,13 +176,21 @@ async fn serve(mut stream: TcpStream, shared: &Shared, connection: &Connection<'
 }
 
 /// 等第一个请求。凡是不能证明自己有密钥的，表现都一样：不回应，到时限断开
-async fn first_request(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result<Vec<u8>> {
+async fn first_request(
+    inbound: &mut Inbound<'_>,
+    shared: &Shared,
+    connection: &Connection<'_>,
+) -> Option<Vec<u8>> {
     let mut place = shared.waiting.enter();
+    let mut logged = false;
     let authenticate = async {
         let result = inbound.next().await;
         let salt = inbound.decoder.salt().copied();
-        let error = match (result, salt) {
+        // 认出来就写进日志。之后要一直等到对方断开或者到时限，那时看到的只是怎么断的
+        logged = true;
+        match (result, salt) {
             (Ok(None), _) => {
+                logged = false;
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "closed before authenticating",
@@ -193,27 +200,37 @@ async fn first_request(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result
                 let record = inbound.bytes(range);
                 if Request::parse(record).is_none() {
                     // 把服务端发出的数据原样发回来，也能走到这里，所以要先于记盐检查
-                    "malformed request".into()
+                    connection.rejected(&"malformed request");
                 } else if !lock(&shared.salts).insert(&salt) {
-                    "replayed connection".into()
+                    connection.replayed();
                 } else {
                     return Ok(record.to_vec());
                 }
             }
-            (Ok(Some(_)), _) => "malformed request".into(),
+            (Ok(Some(_)), _) => connection.rejected(&"malformed request"),
             (Err(e), _) if e.kind() == ErrorKind::InvalidData => {
-                format!("authentication failed: {e}")
+                connection.rejected(&format_args!("authentication failed: {e}"));
             }
-            (Err(e), _) => return Err(e),
-        };
+            (Err(e), _) => {
+                logged = false;
+                return Err(e);
+            }
+        }
         inbound.discard().await?;
-        Err(io::Error::new(ErrorKind::PermissionDenied, error))
+        Err(ErrorKind::PermissionDenied.into())
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = authenticate => result,
         () = place.evicted() => Err(io::Error::other("evicted: too many unauthenticated connections")),
         () = sleep(handshake_limit()) => Err(io::Error::new(ErrorKind::TimedOut, "did not authenticate in time")),
-    }
+    };
+    result
+        .inspect_err(|e| {
+            if !logged {
+                connection.rejected(e);
+            }
+        })
+        .ok()
 }
 
 fn handshake_limit() -> Duration {
