@@ -98,9 +98,10 @@ Numbers are from the lab machine, one core, without VAES.
 - **Errors carry the explanation, one place logs them.** An error says which
   site, which side and how much was transferred. Nothing is timed or counted for
   statistics.
-- **Logging cannot hurt the service.** At most 60 lines a minute about clients and
-  10 about people without the key. A full pipe loses lines, because waiting would
-  stop the only thread.
+- **Logging cannot hurt the service.** At most 60 lines a minute about clients, 10
+  about wrong keys and replays and 10 about connections that show no key. When
+  nobody reads the log, lines are lost, because waiting would stop the only
+  thread.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.
 

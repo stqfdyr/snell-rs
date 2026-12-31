@@ -18,9 +18,15 @@ async fn says_why_a_target_was_not_reached() {
     let server = verbose().await;
     for (host, why) in [
         ("missing.test", "no such name"),
+        ("typo.test", "no such name"),
+        ("a..test", "not a valid name"),
         ("flaky.test", "DNS failed"),
         // 一族说没有、另一族不回应时，不能说成域名没有地址
         ("half.test", "no answer from DNS"),
+        (
+            "lost.test",
+            "Network is unreachable (os error 101), DNS failed",
+        ),
         ("127.0.0.1", "connection refused"),
     ] {
         let mut client = server.connect().await;
@@ -48,7 +54,7 @@ async fn says_why_a_target_was_not_reached() {
 #[tokio::test]
 async fn says_which_side_broke_a_transfer() {
     let (server, origin) = (verbose().await, Origin::new().await);
-    let name = format!("127.0.0.1:{} broke: ", origin.port);
+    let name = format!("127.0.0.1:{}: ", origin.port);
     for command in [1, 5] {
         for side in ["client", "target"] {
             let mut client = server.connect().await;
@@ -84,12 +90,19 @@ async fn says_which_side_broke_a_transfer() {
 async fn says_why_udp_was_not_sent() {
     let server = verbose().await;
     let (mut client, ..) = open_udp(&server).await;
-    send_datagram(&mut client, &named_datagram("missing.test", 53, b"x")).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    drop(client);
+    // 会话还开着就要写，同一个目标只写一次
+    for _ in 0..3 {
+        send_datagram(&mut client, &named_datagram("missing.test", 53, b"x")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     server
         .logged(&["udp to missing.test:53 failed: no such name"])
         .await;
+    assert_eq!(server.log().matches("missing.test").count(), 1);
+    send_datagram(&mut client, &named_datagram("late.test", 53, b"x")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(client);
+    server.logged(&["ended while waiting for DNS"]).await;
 }
 
 /// 认出来马上写，不等对方断开；再多也只写有限的几行
@@ -98,22 +111,31 @@ async fn names_probes_at_once_without_flooding() {
     let (server, origin) = (verbose().await, Origin::new().await);
     let replay = server.connect().await.encode(&origin.request(5, b""));
     let malformed = server.connect().await.encode(&[1, 9, 0]);
+    let mut damaged = server.connect().await.encode(&origin.request(5, b""));
+    *damaged.last_mut().unwrap() ^= 1;
+    // 只连一下就走的再多，也挤不掉后面要紧的
+    for _ in 0..50 {
+        drop(TcpStream::connect(server.addr).await.unwrap());
+    }
+    server.logged(&["too many connections without a key"]).await;
     let mut open = Vec::new();
-    for bytes in [&replay[..], &replay, &malformed, &random::<2000>()] {
+    for bytes in [
+        &replay[..],
+        &replay,
+        &malformed,
+        &damaged,
+        &random::<2000>(),
+    ] {
         let mut stream = TcpStream::connect(server.addr).await.unwrap();
         stream.write_all(bytes).await.unwrap();
         open.push(stream);
         // 两次重放要分出先后
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    for why in ["replay", "malformed", "wrong key"] {
+    for why in ["replay", "malformed", "damaged", "wrong key"] {
         server.logged(&["refused: ", why]).await;
     }
-    for _ in 0..50 {
-        drop(TcpStream::connect(server.addr).await.unwrap());
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(server.log().matches("refused: ").count(), 10);
+    assert_eq!(server.log().matches("refused: closed").count(), 10);
 }
 
 /// 正常的请求从不写；不加 -v 时，出错的也不写
@@ -132,9 +154,14 @@ async fn names_nobody_without_need() {
         drop(target);
         client.end().await;
         client.next().await;
+        // 空着等下一个请求时断开，也不算出错
+        let peer = client.stream.local_addr().unwrap().to_string();
+        client.stream.set_zero_linger().unwrap();
+        drop(client);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let named = format!(":{}", origin.port);
-        assert!(!server.log().contains(&named), "{}", server.log());
+        for name in [format!(":{}", origin.port), peer] {
+            assert!(!server.log().contains(&name), "{}", server.log());
+        }
     }
 }
 

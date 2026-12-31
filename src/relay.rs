@@ -172,7 +172,7 @@ struct Progress {
     /// 写目标时得知连接已经坏了（系统错误码）。内核只报告一次，之后读到的是 0，
     /// 看起来像正常结束，所以要记下来
     target_error: OnceLock<i32>,
-    /// 发给目标、发给客户端的字节数
+    /// 从客户端、从目标收到的字节数
     up: AtomicU64,
     down: AtomicU64,
 }
@@ -188,16 +188,13 @@ impl Progress {
     }
 
     /// 记下写目标的结果，返回是否成功
-    fn wrote(&self, len: usize, result: &io::Result<()>) -> bool {
-        match result {
-            Ok(()) => add(&self.up, len),
-            // EPIPE 只说明目标不再收，它发来的仍可能是完整的
-            Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
-            Err(e) => {
-                if let Some(code) = e.raw_os_error() {
-                    let _ = self.target_error.set(code);
-                }
-            }
+    fn wrote(&self, result: &io::Result<()>) -> bool {
+        // EPIPE 只说明目标不再收，它发来的仍可能是完整的
+        if let Err(e) = result
+            && e.kind() != ErrorKind::BrokenPipe
+            && let Some(code) = e.raw_os_error()
+        {
+            let _ = self.target_error.set(code);
         }
         result.is_ok()
     }
@@ -227,7 +224,8 @@ async fn upload(
     progress: &Progress,
 ) -> Result<(), Stop> {
     // 目标不再收数据时，它发来的内容可能还没转完，所以不算出错，只是把后面的丢掉
-    let mut open = progress.wrote(early.len(), &target.write_all(&early).await);
+    add(&progress.up, early.len());
+    let mut open = progress.wrote(&target.write_all(&early).await);
     drop(early);
     loop {
         let mut batch = Batch::default();
@@ -237,6 +235,7 @@ async fn upload(
                 .map_err(|e| at("client", io::Error::other(e)))?
             {
                 Some(Event::Data(range)) => {
+                    add(&progress.up, range.len());
                     if batch.push(range) {
                         break None;
                     }
@@ -245,8 +244,7 @@ async fn upload(
                 None => break Some(false),
             }
         };
-        let len = batch.ranges.iter().map(ExactSizeIterator::len).sum();
-        open = open && progress.wrote(len, &batch.send(&mut target, inbound).await);
+        open = open && progress.wrote(&batch.send(&mut target, inbound).await);
         let ended = match last {
             Some(true) => true,
             // 没有结束记录就断开：对命令 1 这是正常情形，所以仍当作结束，
@@ -349,20 +347,20 @@ async fn download(
             Err(e) if started => {
                 // 命令 5 不发结束记录就断开已足以说明；命令 1 平时也没有结束记录
                 if !reuse {
-                    client.cut_off().await?;
+                    let _ = client.cut_off().await;
                 }
                 return Err(at("target", e));
             }
             Err(e) => {
                 let reason = DialError::from(io::Error::from(e.kind()));
                 let reply = error_reply(reason.code, reason.message);
-                client.send(&reply).await?;
+                let _ = client.send(&reply).await;
                 return Err(at("target", e));
             }
         };
         if len == 0 {
             if started && reuse {
-                client.end().await?;
+                client.end().await.map_err(|e| at("client", e))?;
                 progress.half_close();
                 return Ok(());
             }
@@ -372,14 +370,15 @@ async fn download(
                 } else {
                     (0xff, "end of file")
                 };
-                client.send(&error_reply(code, message)).await?;
+                let reply = error_reply(code, message);
+                client.send(&reply).await.map_err(|e| at("client", e))?;
             }
             // 与官方一致：不等客户端发完
             return Err(Stop::Done);
         }
         progress.moved();
-        client.write(&out).await.map_err(|e| at("client", e))?;
         add(&progress.down, len);
+        client.write(&out).await.map_err(|e| at("client", e))?;
         head = &[];
         busy = len >= READ_SIZE / 2;
     }
@@ -468,7 +467,7 @@ mod tests {
         let mut client = TcpStream::connect(address).await.unwrap();
         let _peer = listener.accept().await.unwrap();
         let progress = Progress::default();
-        assert!(!progress.wrote(1, &Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))));
+        assert!(!progress.wrote(&Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))));
         let profile = Arc::new(Profile::new(b"0123456789abcdef"));
         let mut outbound = Outbound::new(client.split().1, profile);
         let result = download(target.split().0, &mut outbound, true, &progress).await;

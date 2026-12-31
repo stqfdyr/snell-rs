@@ -57,6 +57,8 @@ struct Shared {
     waiting: Waiting,
     verbose: bool,
     clients: Limited,
+    /// 重放、密钥不对等，比只连一下就走的要紧，不能被后者挤掉
+    probes: Limited,
     strangers: Limited,
 }
 
@@ -71,6 +73,7 @@ impl Shared {
 
 /// 运行服务。只有启动失败或监听意外停止才返回
 pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<(), String> {
+    crate::log::prepare();
     let salts = match state {
         Some(directory) => Salts::stored_in(directory)
             .map_err(|e| format!("cannot use replay records in {}: {e}", directory.display()))?,
@@ -87,8 +90,9 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         salts: Mutex::new(salts),
         waiting: Waiting::new((raise_file_limit() / 4).min(MAX_WAITING) as usize),
         verbose,
-        clients: Limited::new(CLIENT_LINES),
-        strangers: Limited::new(STRANGER_LINES),
+        clients: Limited::new("failed requests", CLIENT_LINES),
+        probes: Limited::new("wrong keys or replays", STRANGER_LINES),
+        strangers: Limited::new("connections without a key", STRANGER_LINES),
     });
     let mut listeners = Vec::new();
     for &address in &config.listen {
@@ -158,7 +162,7 @@ fn enable_fast_open(socket: &Socket) {
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
     // 描述符用完时每秒失败十次。单独限量，不与客户端的行互相挤
-    let failures = Limited::new(1);
+    let failures = Limited::new("failures to accept", 1);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
@@ -207,8 +211,14 @@ async fn first_request(
         Ok(record) => return Some(record),
         Err(error) => error,
     };
-    shared.note(&shared.strangers, peer, &format_args!("refused: {error}"));
-    if error.kind() == ErrorKind::PermissionDenied {
+    let recognised = error.kind() == ErrorKind::PermissionDenied;
+    let limited = if recognised {
+        &shared.probes
+    } else {
+        &shared.strangers
+    };
+    shared.note(limited, peer, &format_args!("refused: {error}"));
+    if recognised {
         tokio::select! {
             _ = inbound.discard() => {}
             () = place.evicted() => {}
@@ -241,8 +251,11 @@ async fn authenticate(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result<
             }
         }
         (Ok(Some(_)), _) => "malformed request, though the key is right".into(),
-        (Err(e), _) if e.kind() == ErrorKind::InvalidData => {
-            format!("wrong key or not a Snell client: {e}")
+        (Err(e), Some(_)) if e.kind() == ErrorKind::InvalidData => {
+            format!("damaged data, though the key is right: {e}")
+        }
+        (Err(e), None) if e.kind() == ErrorKind::InvalidData => {
+            format!("wrong key or mode, or not a Snell client: {e}")
         }
         (Err(e), _) => return Err(e),
     };
@@ -268,7 +281,11 @@ async fn requests(
         match Request::parse(&record) {
             None => return Err(io::Error::new(ErrorKind::InvalidData, "malformed request")),
             Some(Request::Ping) => return outbound.send(&[REPLY_PONG]).await,
-            Some(Request::Udp) => return udp::serve(inbound, outbound, &shared.dialer).await,
+            Some(Request::Udp) => {
+                let note = |what: &dyn Display| shared.note(&shared.clients, peer, what);
+                let result = udp::serve(inbound, outbound, &shared.dialer, note).await;
+                return result.map_err(|e| io::Error::other(format!("udp session: {e}")));
+            }
             Some(Request::Connect {
                 reuse,
                 target,
@@ -298,7 +315,7 @@ async fn requests(
                     Err(Stop::Done) => return Ok(()),
                     Err(Stop::Failed(e)) => {
                         let took = start.elapsed();
-                        let why = format!("{target} broke: {e}, after {took:.1?}");
+                        let why = format!("{target}: {e}, after {took:.1?}");
                         return Err(io::Error::other(why));
                     }
                 }
@@ -307,9 +324,13 @@ async fn requests(
         let Ok(next) = timeout(REUSE_IDLE, inbound.next()).await else {
             return Ok(());
         };
-        let next = next.map_err(|e| io::Error::other(format!("idle connection: {e}")))?;
-        let Some(Event::Data(range)) = next else {
-            return Ok(());
+        let range = match next {
+            Ok(Some(Event::Data(range))) => range,
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                return Err(io::Error::other(format!("between requests: {e}")));
+            }
+            // 空着的连接断了，没有请求受影响
+            _ => return Ok(()),
         };
         record.extend_from_slice(inbound.bytes(range));
     }

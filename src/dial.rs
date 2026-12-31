@@ -169,7 +169,17 @@ impl Dialer {
                 }
             }
         }
-        Err(failure.map_or_else(|| found.failure(), DialError::from))
+        let Some(e) = failure else {
+            return Err(found.failure());
+        };
+        // 只试过本机去不了的地址时，真正的原因可能是另一族没有查到
+        let detail = found
+            .trouble()
+            .filter(|_| e.kind() == ErrorKind::NetworkUnreachable)
+            .map(|why| format!("{e}, {why}"));
+        let mut error = DialError::from(e);
+        error.detail = detail.or(error.detail);
+        Err(error)
     }
 
     /// 给 UDP 用的一个地址。UDP 发出去没有回音，不能像 TCP 那样换着试，
@@ -195,7 +205,10 @@ impl Dialer {
         // 照原样去查。按主机名规则检查会拒掉真实在用的域名，如中间带下划线的。
         // 这样得到的是完整域名，不会套用 resolv.conf 里的 search
         let labels = name.strip_suffix('.').unwrap_or(name).split('.');
-        let name = Name::from_labels(labels.map(str::as_bytes)).map_err(|_| DialError::DNS)?;
+        let name = Name::from_labels(labels.map(str::as_bytes)).map_err(|_| DialError {
+            detail: Some("not a valid name".into()),
+            ..DialError::DNS
+        })?;
         let mut running = JoinSet::new();
         for (family, resolver) in self.resolvers.iter().enumerate() {
             let (resolver, name) = (resolver.clone(), name.clone());
@@ -284,8 +297,13 @@ impl Lookup<'_> {
         self.patience
             .get_or_insert_with(|| Instant::now() + RESOLUTION_DELAY);
         let all = answer.unwrap_or_else(|e| {
-            // “没有这种地址”很平常，不如另一族的真正故障要紧
-            if self.trouble.is_none() || !e.is_no_records_found() {
+            // 域名不存在是对两族说的，最确定；“没有这种地址”很平常，不如另一族的故障要紧
+            let weight = |e: &NetError| (e.is_nx_domain(), !e.is_no_records_found());
+            if self
+                .trouble
+                .as_ref()
+                .is_none_or(|old| weight(&e) > weight(old))
+            {
                 self.trouble = Some(e);
             }
             Vec::new()
@@ -300,16 +318,20 @@ impl Lookup<'_> {
         if self.exists {
             return DialError::FORBIDDEN;
         }
-        let detail = match &self.trouble {
-            Some(e) if e.is_nx_domain() => "no such name".into(),
-            Some(e) if !e.is_no_records_found() => format!("DNS failed: {e}"),
-            // 一族说没有、另一族还没回应时，不能断定这个域名没有地址
-            Some(_) if self.running.is_empty() => "the name has no address".into(),
-            _ => "no answer from DNS".into(),
-        };
+        let why = self.trouble();
         DialError {
-            detail: Some(detail),
+            detail: Some(why.unwrap_or_else(|| "the name has no address".into())),
             ..DialError::DNS
+        }
+    }
+
+    /// 没有查全是什么原因；两族都有了答复就是 `None`
+    fn trouble(&self) -> Option<String> {
+        match &self.trouble {
+            Some(e) if e.is_nx_domain() => Some("no such name".into()),
+            Some(e) if !e.is_no_records_found() => Some(format!("DNS failed: {e}")),
+            _ if !self.running.is_empty() => Some("no answer from DNS".into()),
+            _ => None,
         }
     }
 }

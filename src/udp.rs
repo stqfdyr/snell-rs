@@ -10,10 +10,11 @@ use crate::{
 };
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fmt::Display,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -36,9 +37,11 @@ pub async fn serve(
     inbound: &mut Inbound<'_>,
     client: &mut Outbound<'_>,
     dialer: &Arc<Dialer>,
+    note: impl Fn(&dyn Display),
 ) -> io::Result<()> {
     client.send(&[REPLY_TUNNEL]).await?;
-    let (socket, dual) = bind()?;
+    let (socket, dual) =
+        bind().map_err(|e| io::Error::other(format!("cannot open a UDP port: {e}")))?;
     let last = std::sync::Mutex::new(Instant::now());
     let active = || *lock(&last) = Instant::now();
     let idle = async {
@@ -50,16 +53,10 @@ pub async fn serve(
             sleep_until(deadline).await;
         }
     };
-    // 第一个没发出去的包是为什么
-    let lost = OnceLock::new();
-    let result = tokio::select! {
-        result = to_targets(inbound, &socket, dual, dialer, &lost, active) => result,
+    tokio::select! {
+        result = to_targets(inbound, &socket, dual, dialer, &note, active) => result,
         result = to_client(client, &socket, active) => result,
         () = idle => Ok(()),
-    };
-    match lost.into_inner() {
-        Some(why) => Err(io::Error::other(why)),
-        None => result,
     }
 }
 
@@ -84,19 +81,28 @@ async fn to_targets(
     socket: &UdpSocket,
     dual: bool,
     dialer: &Arc<Dialer>,
-    lost: &OnceLock<String>,
+    note: impl Fn(&dyn Display),
     active: impl Fn(),
 ) -> io::Result<()> {
     // 每个目标只判断或解析一次，同一会话里不换地址；None 表示不许访问
     let mut known: HashMap<Target, Option<SocketAddr>> = HashMap::new();
     let mut resolving = JoinSet::new();
-    let failed = |target: &Target, why: DialError| {
-        lost.get_or_init(|| format!("udp to {target} failed: {why}"));
+    // 每个目标只说一次：同一个地方往往会连着发很多包
+    let mut told = HashSet::new();
+    let mut failed = |target: &Target, why: &dyn Display| {
+        if told.len() < MAX_KNOWN && told.insert(target.clone()) {
+            note(&format_args!("udp to {target} failed: {why}"));
+        }
     };
     loop {
         let (target, address, payload) = tokio::select! {
             event = inbound.next() => {
-                let Some(Event::Data(range)) = event? else { return Ok(()) };
+                let Ok(Some(Event::Data(range))) = event else {
+                    if !resolving.is_empty() {
+                        note(&"udp session ended while waiting for DNS");
+                    }
+                    return event.map(|_| ());
+                };
                 let Some(Datagram { target, payload }) = Datagram::parse(inbound.bytes(range)) else {
                     return Err(io::Error::new(ErrorKind::InvalidData, "malformed UDP packet"));
                 };
@@ -107,7 +113,7 @@ async fn to_targets(
                 });
                 if let Some(address) = address {
                     if let Err(e) = send(socket, dual, address, payload).await {
-                        failed(&target, e);
+                        failed(&target, &e);
                     }
                     remember(&mut known, target, address);
                 } else if resolving.len() < MAX_RESOLVING {
@@ -116,6 +122,8 @@ async fn to_targets(
                         let found = dialer.resolve(&target).await;
                         (target, found, payload)
                     });
+                } else {
+                    failed(&target, &"too many names being looked up");
                 }
                 continue;
             }
@@ -125,7 +133,7 @@ async fn to_targets(
                     Err(DialError::FORBIDDEN) => None,
                     // 解析失败可能只是一时的，不记住，下一个包再试
                     Err(e) => {
-                        failed(&target, e);
+                        failed(&target, &e);
                         continue;
                     }
                 };
@@ -133,7 +141,7 @@ async fn to_targets(
             }
         };
         if let Err(e) = send(socket, dual, address, &payload).await {
-            failed(&target, e);
+            failed(&target, &e);
         }
         remember(&mut known, target, address);
     }
