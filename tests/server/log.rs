@@ -103,6 +103,17 @@ async fn says_why_udp_was_not_sent() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(client);
     server.logged(&["ended while waiting for DNS"]).await;
+
+    // 一个会话里失败再多，也挤不掉 TCP 的
+    let (mut client, ..) = open_udp(&server).await;
+    for i in 0..70 {
+        let data = named_datagram(&format!("missing{i}.test"), 53, b"x");
+        send_datagram(&mut client, &data).await;
+    }
+    server.logged(&["too many UDP failures"]).await;
+    let mut client = server.connect().await;
+    client.send(&connect(5, "127.0.0.1", 1)).await;
+    server.logged(&["cannot connect to 127.0.0.1:1"]).await;
 }
 
 /// 认出来马上写，不等对方断开；再多也只写有限的几行

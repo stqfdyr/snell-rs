@@ -65,8 +65,8 @@ to it. "up" is what came from the client, "down" what came from the site.
 protocol that only sends. Lines are written when a connection ends, so a site
 that hangs without closing shows up late.
 
-A minute has room for 60 lines about failed requests; when more are left out, a
-line says so. A UDP session names each target once.
+A minute has room for 60 lines about failed requests and 60 about UDP; when more
+are left out, a line says so. A UDP session names each target once.
 
 ## Build and test
 

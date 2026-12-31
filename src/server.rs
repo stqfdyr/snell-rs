@@ -57,6 +57,8 @@ struct Shared {
     waiting: Waiting,
     verbose: bool,
     clients: Limited,
+    /// 一个 UDP 会话就能有上千个目标，不能挤掉 TCP 的
+    datagrams: Limited,
     /// 重放、密钥不对等，比只连一下就走的要紧，不能被后者挤掉
     probes: Limited,
     strangers: Limited,
@@ -91,6 +93,7 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         waiting: Waiting::new((raise_file_limit() / 4).min(MAX_WAITING) as usize),
         verbose,
         clients: Limited::new("failed requests", CLIENT_LINES),
+        datagrams: Limited::new("UDP failures", CLIENT_LINES),
         probes: Limited::new("wrong keys or replays", STRANGER_LINES),
         strangers: Limited::new("connections without a key", STRANGER_LINES),
     });
@@ -282,7 +285,7 @@ async fn requests(
             None => return Err(io::Error::new(ErrorKind::InvalidData, "malformed request")),
             Some(Request::Ping) => return outbound.send(&[REPLY_PONG]).await,
             Some(Request::Udp) => {
-                let note = |what: &dyn Display| shared.note(&shared.clients, peer, what);
+                let note = |what: &dyn Display| shared.note(&shared.datagrams, peer, what);
                 let result = udp::serve(inbound, outbound, &shared.dialer, note).await;
                 return result.map_err(|e| io::Error::other(format!("udp session: {e}")));
             }
