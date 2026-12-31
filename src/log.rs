@@ -7,7 +7,10 @@ use std::{
     fs::OpenOptions,
     io::{self, IsTerminal, Write},
     os::unix::fs::OpenOptionsExt,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,25 +21,42 @@ pub fn prepare() {
         let mut options = OpenOptions::new();
         options.write(true);
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-        if let Ok(terminal) = options.open("/proc/self/fd/2") {
-            let _ = rustix::stdio::dup2_stderr(terminal);
-        }
+        let _ = match options.open("/proc/self/fd/2") {
+            Ok(terminal) => rustix::stdio::dup2_stderr(terminal),
+            // 换了用户就没有权限另外打开，只好连同启动它的 shell 一起改
+            Err(_) => rustix::io::ioctl_fionbio(io::stderr(), true),
+        };
     }
     // 默认的做法是直接写标准错误，会等
-    std::panic::set_hook(Box::new(|panic| {
-        log(format_args!("{panic}"));
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if writable() {
+            report(panic);
+        }
     }));
 }
 
-/// 写一行，返回是否写成。没人收日志时宁可丢掉这一行：
-/// 服务只有一个线程，等在这里就全停了
-pub fn log(line: fmt::Arguments<'_>) -> bool {
+fn writable() -> bool {
     let stderr = io::stderr();
     let mut ready = [PollFd::new(&stderr, PollFlags::OUT)];
     // 管道可写是指至少还能放下 4096 字节，而一行没有这么长
     poll(&mut ready, Some(&Timespec::default())).is_ok_and(|count| count > 0)
-        // 不用 eprintln!：它写不出去会 panic
-        && (&stderr).write_all(format!("{line}\n").as_bytes()).is_ok()
+}
+
+/// 上一行只写进去一部分
+static CUT: AtomicBool = AtomicBool::new(false);
+
+/// 写一行，返回是否写成。没人收日志时宁可丢掉这一行：
+/// 服务只有一个线程，等在这里就全停了
+pub fn log(line: fmt::Arguments<'_>) -> bool {
+    if !writable() {
+        return false;
+    }
+    let start = if CUT.load(Relaxed) { "\n" } else { "" };
+    // 不用 eprintln!：它写不出去会 panic
+    let result = io::stderr().write_all(format!("{start}{line}\n").as_bytes());
+    CUT.store(result.is_err(), Relaxed);
+    result.is_ok()
 }
 
 /// 每分钟最多写这么多行。日志总量有限，刷屏会挤掉有用的
@@ -59,14 +79,14 @@ impl Limited {
         if since.elapsed() >= Duration::from_secs(60) {
             (*since, *count) = (Instant::now(), 0);
         }
-        *count = count.saturating_add(1);
-        if *count <= self.lines {
-            log(line);
-        } else if *count == self.lines + 1 {
+        // 没写成的不算，下次再说
+        if *count < self.lines {
+            *count += u32::from(log(line));
+        } else if *count == self.lines {
             let what = self.what;
-            log(format_args!(
+            *count += u32::from(log(format_args!(
                 "too many {what}, leaving out the rest of this minute"
-            ));
+            )));
         }
     }
 }

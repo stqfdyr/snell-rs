@@ -354,12 +354,14 @@ impl Decoder {
             };
             let (prefix, header) = record.split_at_mut(prefix);
             cipher.open(prefix, header)?;
+            at += prefix.len() + HEADER_LEN;
+            let field = |i| usize::from(u16::from_be_bytes([header[i], header[i + 1]]));
+            // 先记下来：头解得开就说明密钥对，版本不对也一样
+            let pending = *self.pending.insert((field(3), field(5)));
             if header[0] != VERSION {
                 return Err(Error::Version(header[0]));
             }
-            at += prefix.len() + HEADER_LEN;
-            let field = |i| usize::from(u16::from_be_bytes([header[i], header[i + 1]]));
-            *self.pending.insert((field(3), field(5)))
+            pending
         };
 
         let body = if payload > 0 { payload + TAG_LEN } else { 0 };

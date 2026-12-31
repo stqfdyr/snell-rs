@@ -9,6 +9,9 @@
   cannot flood it.
 - A download cut short because the network to the site died is no longer passed
   off as complete.
+- On a server without IPv6, a site whose IPv4 address does not answer is reported
+  as timed out, not as an unreachable network, and one failed DNS query no longer
+  breaks a UDP target for the whole session.
 
 ## 0.1.0
 

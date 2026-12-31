@@ -1,6 +1,7 @@
 //! 日志：真出一次问题，核对写下来的那一行；以及写日志不会拖累服务。
 
 use super::*;
+use socket2::{Domain, Socket, Type};
 
 async fn started(options: &str, log: Log) -> Server {
     let program = PathBuf::from(env!("CARGO_BIN_EXE_snell-rs"));
@@ -102,7 +103,9 @@ async fn says_why_udp_was_not_sent() {
     send_datagram(&mut client, &named_datagram("late.test", 53, b"x")).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(client);
-    server.logged(&["ended while waiting for DNS"]).await;
+    server
+        .logged(&["udp to late.test:53 failed: the client left"])
+        .await;
 
     // 一个会话里失败再多，也挤不掉 TCP 的
     let (mut client, ..) = open_udp(&server).await;
@@ -128,7 +131,9 @@ async fn names_probes_at_once_without_flooding() {
     for _ in 0..50 {
         drop(TcpStream::connect(server.addr).await.unwrap());
     }
-    server.logged(&["too many connections without a key"]).await;
+    server
+        .logged(&["too many connections without the key"])
+        .await;
     let mut open = Vec::new();
     for bytes in [
         &replay[..],
@@ -143,8 +148,10 @@ async fn names_probes_at_once_without_flooding() {
         // 两次重放要分出先后
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    for why in ["replay", "malformed", "damaged", "wrong key"] {
-        server.logged(&["refused: ", why]).await;
+    for why in ["replay", "malformed", "damaged"] {
+        server
+            .logged(&["refused, though the key is right: ", why])
+            .await;
     }
     assert_eq!(server.log().matches("refused: closed").count(), 10);
 }
@@ -198,4 +205,57 @@ async fn reports_running_out_of_files_once() {
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(server.log().matches("cannot accept").count(), 1);
+}
+
+/// 有一族去不了时，说的仍然是另一族的情况
+#[tokio::test]
+async fn blames_the_family_that_can_be_reached() {
+    let server = verbose().await;
+    // 等着接受的已经满了，再来的 SYN 没有回应
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let any: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    socket.bind(&any.into()).unwrap();
+    socket.listen(0).unwrap();
+    let full = socket.local_addr().unwrap().as_socket().unwrap();
+    let _held = TcpStream::connect(full).await.unwrap();
+    let mut client = server.connect().await;
+    client.send(&connect(5, "far6.test", full.port())).await;
+    let got = client.next_within(Duration::from_secs(12)).await;
+    assert_eq!(got, failure(0x05, "connection timed out"));
+}
+
+/// 一时查不到 IPv4，不能让整个会话都用去不了的 IPv6
+#[tokio::test]
+async fn udp_recovers_when_dns_does() {
+    let server = verbose().await;
+    let (mut client, origin, port) = open_udp(&server).await;
+    let data = named_datagram("heal.test", port, b"x");
+    send_datagram(&mut client, &data).await;
+    server
+        .logged(&["no route to its address, DNS failed"])
+        .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    send_datagram(&mut client, &data).await;
+    assert!(receive(&origin).await.is_some());
+}
+
+/// 复用的连接断在请求中间，说明有请求受了影响
+#[tokio::test]
+async fn reports_a_request_cut_in_half() {
+    let (server, origin) = (verbose().await, Origin::new().await);
+    let mut client = server.connect().await;
+    let mut target = origin.open(&mut client, 5).await;
+    target.write_all(b"answer").await.unwrap();
+    drop(target);
+    assert_eq!(client.next().await, reply(b"answer"));
+    client.next().await;
+    client.end().await;
+    let next = client.encode(&origin.request(5, b""));
+    client
+        .stream
+        .write_all(&next[..next.len() - 1])
+        .await
+        .unwrap();
+    drop(client);
+    server.logged(&["in the middle of a request"]).await;
 }

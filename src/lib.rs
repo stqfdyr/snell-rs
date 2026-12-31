@@ -13,6 +13,7 @@ mod relay;
 mod server;
 mod udp;
 
+pub use log::log;
 pub use server::run;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

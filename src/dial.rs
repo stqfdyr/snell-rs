@@ -147,8 +147,7 @@ impl Dialer {
                 Some(done) = running.join_next() => match done.map_err(io::Error::other).flatten() {
                     Ok(stream) => return Ok(stream),
                     Err(e) => {
-                        // 本机没有某一族网络时立刻得到“网络不可达”，它不说明目标的问题
-                        if failure.as_ref().is_none_or(|f| f.kind() == ErrorKind::NetworkUnreachable) {
+                        if failure.as_ref().is_none_or(is_local) {
                             failure = Some(e);
                         }
                         next_attempt = Instant::now();
@@ -163,7 +162,7 @@ impl Dialer {
                 },
                 () = sleep_until(deadline) => {
                     if !running.is_empty() {
-                        failure.get_or_insert(ErrorKind::TimedOut.into());
+                        failure = failure.filter(|e| !is_local(e)).or(Some(ErrorKind::TimedOut.into()));
                     }
                     break;
                 }
@@ -175,7 +174,7 @@ impl Dialer {
         // 只试过本机去不了的地址时，真正的原因可能是另一族没有查到
         let detail = found
             .trouble()
-            .filter(|_| e.kind() == ErrorKind::NetworkUnreachable)
+            .filter(|_| is_local(&e))
             .map(|why| format!("{e}, {why}"));
         let mut error = DialError::from(e);
         error.detail = detail.or(error.detail);
@@ -198,7 +197,15 @@ impl Dialer {
             }
             last = Some(address);
         }
-        last.ok_or_else(|| found.failure())
+        match (last, found.trouble()) {
+            (Some(address), None) => Ok(address),
+            // 能去的地址可能在没查到的那一族里，不能让整个会话都用这一个
+            (Some(_), Some(why)) => Err(DialError {
+                detail: Some(format!("no route to its address, {why}")),
+                ..DialError::DNS
+            }),
+            (None, _) => Err(found.failure()),
+        }
     }
 
     fn look_up(&self, name: &str) -> Result<Lookup<'_>, DialError> {
@@ -334,6 +341,13 @@ impl Lookup<'_> {
             _ => None,
         }
     }
+}
+
+/// 本机没有这一族网络时立刻得到的错误，不说明目标的问题
+fn is_local(error: &io::Error) -> bool {
+    use ErrorKind::{AddrNotAvailable, NetworkUnreachable};
+    matches!(error.kind(), AddrNotAvailable | NetworkUnreachable)
+        || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 
 async fn connect(address: SocketAddr) -> io::Result<TcpStream> {

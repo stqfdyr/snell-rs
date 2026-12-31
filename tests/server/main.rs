@@ -153,8 +153,10 @@ async fn receive(socket: &UdpSocket) -> Option<(Vec<u8>, std::net::SocketAddr)> 
 /// - `half.test` 没有 IPv6 地址，查 IPv4 时没有回应
 /// - `late.test`、`later.test` 查 IPv4 时隔 1.1 秒才回应
 /// - `typo.test` 查 IPv4 说不存在，查 IPv6 出错
+/// - `far6.test` 还有一个去不了的 IPv6 地址
 /// - `lost.test` 的 IPv6 地址去不了，查 IPv4 出错
 /// - `flaky.test` 第一秒内查询都失败
+/// - `heal.test` 第一秒内查 IPv4 失败，IPv6 地址去不了
 ///
 /// 其余域名不存在
 async fn dns() -> String {
@@ -186,7 +188,10 @@ async fn dns() -> String {
                 b"typo" => (if is_ipv6 { 2 } else { 3 }, None),
                 // 向多播地址建 TCP 连接，内核立刻说网络不可达
                 b"lost" => (if is_ipv6 { 0 } else { 2 }, v6("ff0e::1")),
-                b"flaky" => {
+                // 广播地址：TCP 说网络不可达，UDP 说没有权限
+                b"heal" if is_ipv6 => (0, v6("::ffff:255.255.255.255")),
+                b"far6" => (0, v6("ff0e::1")),
+                b"flaky" | b"heal" => {
                     let since = flaky_since.get_or_insert_with(std::time::Instant::now);
                     let failing = since.elapsed() < Duration::from_secs(1);
                     (if failing { 2 } else { 0 }, None)

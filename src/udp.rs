@@ -87,19 +87,22 @@ async fn to_targets(
     // 每个目标只判断或解析一次，同一会话里不换地址；None 表示不许访问
     let mut known: HashMap<Target, Option<SocketAddr>> = HashMap::new();
     let mut resolving = JoinSet::new();
-    // 每个目标只说一次：同一个地方往往会连着发很多包
+    let mut pending = HashSet::new();
+    // 同样的话只说一次：同一个地方往往会连着发很多包
     let mut told = HashSet::new();
     let mut failed = |target: &Target, why: &dyn Display| {
-        if told.len() < MAX_KNOWN && told.insert(target.clone()) {
-            note(&format_args!("udp to {target} failed: {why}"));
+        let line = format!("udp to {target} failed: {why}");
+        if told.len() < MAX_KNOWN && !told.contains(&line) {
+            note(&line);
+            told.insert(line);
         }
     };
     loop {
         let (target, address, payload) = tokio::select! {
             event = inbound.next() => {
                 let Ok(Some(Event::Data(range))) = event else {
-                    if !resolving.is_empty() {
-                        note(&"udp session ended while waiting for DNS");
+                    for target in &pending {
+                        failed(target, &"the client left while waiting for DNS");
                     }
                     return event.map(|_| ());
                 };
@@ -118,6 +121,7 @@ async fn to_targets(
                     remember(&mut known, target, address);
                 } else if resolving.len() < MAX_RESOLVING {
                     let (dialer, payload) = (dialer.clone(), payload.to_vec());
+                    pending.insert(target.clone());
                     resolving.spawn(async move {
                         let found = dialer.resolve(&target).await;
                         (target, found, payload)
@@ -128,6 +132,7 @@ async fn to_targets(
                 continue;
             }
             Some(Ok((target, found, payload))) = resolving.join_next() => {
+                pending.remove(&target);
                 let address = match found {
                     Ok(address) => Some(address),
                     Err(DialError::FORBIDDEN) => None,
@@ -180,7 +185,7 @@ async fn to_client(
     active: impl Fn(),
 ) -> io::Result<()> {
     loop {
-        socket.readable().await?;
+        socket.readable().await.map_err(io::Error::other)?;
         let now = client.now();
         let (mut packet, mut out) = (Buffer::take(), Buffer::take());
         while out.len() < FLUSH {
@@ -196,7 +201,7 @@ async fn to_client(
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
+                Err(e) => return Err(io::Error::other(format!("cannot receive: {e}"))),
             }
         }
         drop(packet);

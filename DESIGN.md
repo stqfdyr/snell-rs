@@ -99,8 +99,8 @@ Numbers are from the lab machine, one core, without VAES.
   site, which side and how much was transferred. Nothing is timed or counted for
   statistics.
 - **Logging cannot hurt the service.** At most 60 lines a minute about requests, 60
-  about UDP, 10 about wrong keys and replays and 10 about connections that show
-  no key. When nobody reads the log, lines are lost, because waiting would stop
+  about UDP, 10 about connections that show the key and are refused, and 10 about
+  the rest. When nobody reads the log, lines are lost, because waiting would stop
   the only thread.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.
