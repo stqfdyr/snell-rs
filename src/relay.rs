@@ -13,7 +13,7 @@ use std::{
     ops::Range,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     task::{Poll, ready},
@@ -169,9 +169,9 @@ struct Progress {
     half_closed: AtomicBool,
     /// 客户端发来的数据已完整结束
     uploaded: AtomicBool,
-    /// 写目标时得知连接已被重置。内核只报告一次，之后读到的是 0，
+    /// 写目标时得知连接已经坏了（系统错误码）。内核只报告一次，之后读到的是 0，
     /// 看起来像正常结束，所以要记下来
-    target_reset: AtomicBool,
+    target_error: OnceLock<i32>,
     /// 发给目标、发给客户端的字节数
     up: AtomicU64,
     down: AtomicU64,
@@ -191,10 +191,13 @@ impl Progress {
     fn wrote(&self, len: usize, result: &io::Result<()>) -> bool {
         match result {
             Ok(()) => add(&self.up, len),
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
-                self.target_reset.store(true, Relaxed);
+            // EPIPE 只说明目标不再收，它发来的仍可能是完整的
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+            Err(e) => {
+                if let Some(code) = e.raw_os_error() {
+                    let _ = self.target_error.set(code);
+                }
             }
-            Err(_) => {}
         }
         result.is_ok()
     }
@@ -334,9 +337,10 @@ async fn download(
             Err(e) => Err(e),
         };
         let read = match read {
-            Ok((_, 0)) if progress.target_reset.load(Relaxed) => {
-                Err(ErrorKind::ConnectionReset.into())
-            }
+            Ok(done) if done.1 == 0 => match progress.target_error.get() {
+                Some(code) => Err(io::Error::from_raw_os_error(*code)),
+                None => Ok(done),
+            },
             read => read,
         };
         let started = head.is_empty();
@@ -452,6 +456,23 @@ mod tests {
         }
         let quiet = start.elapsed() - HOUR * 11 / 2;
         assert!(quiet > HOUR - Duration::from_secs(20) && quiet < HOUR * 11 / 10);
+    }
+
+    /// 网络断了，写目标时内核报告超时，之后读到的 0 不能当成正常结束
+    #[tokio::test]
+    async fn a_failed_write_is_not_mistaken_for_the_end() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut target = TcpStream::connect(address).await.unwrap();
+        drop(listener.accept().await.unwrap());
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let _peer = listener.accept().await.unwrap();
+        let progress = Progress::default();
+        assert!(!progress.wrote(1, &Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))));
+        let profile = Arc::new(Profile::new(b"0123456789abcdef"));
+        let mut outbound = Outbound::new(client.split().1, profile);
+        let result = download(target.split().0, &mut outbound, true, &progress).await;
+        assert!(matches!(result, Err(Stop::Failed(_))));
     }
 
     #[tokio::test(start_paused = true)]
