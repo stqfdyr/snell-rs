@@ -54,12 +54,13 @@ one line for every request that failed or took over a second to connect, which
 [client] slow to connect to site.example:443: 1.2s
 [client] site.example:443: target side: Connection reset by peer (os error 104), 517 bytes up, 0 down, after 80.2ms
 [client] udp to site.example:443 failed: no such name
-[client] refused: replay of an earlier connection
+[client] refused, though the key is right: replay of an earlier connection
 ```
 
 "target side" is the site or the way to it, "client side" the client or the way
 to it. "up" is what came from the client, "down" what came from the site.
-"refused" lines are scanners, a wrong key, or an attack.
+"refused" lines are scanners or a wrong key. "though the key is right" is a
+replay attack, or a client that was cut off or speaks another version.
 
 "no answer before the client finished" is a slow site, a page closed early, or a
 protocol that only sends. Lines are written when a connection ends, so a site

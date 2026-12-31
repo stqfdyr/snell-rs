@@ -1,6 +1,7 @@
 //! 日志：真出一次问题，核对写下来的那一行；以及写日志不会拖累服务。
 
 use super::*;
+use socket2::{Domain, Socket, Type};
 
 async fn started(options: &str, log: Log) -> Server {
     let program = PathBuf::from(env!("CARGO_BIN_EXE_snell-rs"));
@@ -102,7 +103,9 @@ async fn says_why_udp_was_not_sent() {
     send_datagram(&mut client, &named_datagram("late.test", 53, b"x")).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(client);
-    server.logged(&["ended while waiting for DNS"]).await;
+    server
+        .logged(&["udp to late.test:53 failed: the client left"])
+        .await;
 
     // 一个会话里失败再多，也挤不掉 TCP 的
     let (mut client, ..) = open_udp(&server).await;
@@ -128,7 +131,9 @@ async fn names_probes_at_once_without_flooding() {
     for _ in 0..50 {
         drop(TcpStream::connect(server.addr).await.unwrap());
     }
-    server.logged(&["too many connections without a key"]).await;
+    server
+        .logged(&["too many connections without the key"])
+        .await;
     let mut open = Vec::new();
     for bytes in [
         &replay[..],
@@ -143,8 +148,10 @@ async fn names_probes_at_once_without_flooding() {
         // 两次重放要分出先后
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    for why in ["replay", "malformed", "damaged", "wrong key"] {
-        server.logged(&["refused: ", why]).await;
+    for why in ["replay", "malformed", "damaged"] {
+        server
+            .logged(&["refused, though the key is right: ", why])
+            .await;
     }
     assert_eq!(server.log().matches("refused: closed").count(), 10);
 }
@@ -198,4 +205,138 @@ async fn reports_running_out_of_files_once() {
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(server.log().matches("cannot accept").count(), 1);
+}
+
+/// 有一族去不了时，说的仍然是另一族的情况
+#[tokio::test]
+async fn blames_the_family_that_can_be_reached() {
+    let server = verbose().await;
+    // 等着接受的已经满了，再来的 SYN 没有回应
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let any: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    socket.bind(&any.into()).unwrap();
+    socket.listen(0).unwrap();
+    let full = socket.local_addr().unwrap().as_socket().unwrap();
+    let _held = TcpStream::connect(full).await.unwrap();
+    let mut client = server.connect().await;
+    client.send(&connect(5, "far6.test", full.port())).await;
+    let got = client.next_within(Duration::from_secs(12)).await;
+    assert_eq!(got, failure(0x05, "connection timed out"));
+}
+
+/// 一时查不到 IPv4，不能让整个会话都用去不了的 IPv6
+#[tokio::test]
+async fn udp_recovers_when_dns_does() {
+    let server = verbose().await;
+    let (mut client, origin, port) = open_udp(&server).await;
+    let data = named_datagram("heal.test", port, b"x");
+    send_datagram(&mut client, &data).await;
+    server
+        .logged(&["no route to its address, DNS failed"])
+        .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    send_datagram(&mut client, &data).await;
+    assert!(receive(&origin).await.is_some());
+}
+
+/// 复用的连接断在请求中间，说明有请求受了影响
+#[tokio::test]
+async fn reports_a_request_cut_in_half() {
+    let (server, origin) = (verbose().await, Origin::new().await);
+    let mut client = server.connect().await;
+    let mut target = origin.open(&mut client, 5).await;
+    target.write_all(b"answer").await.unwrap();
+    drop(target);
+    assert_eq!(client.next().await, reply(b"answer"));
+    client.next().await;
+    client.end().await;
+    let next = client.encode(&origin.request(5, b""));
+    client
+        .stream
+        .write_all(&next[..next.len() - 1])
+        .await
+        .unwrap();
+    drop(client);
+    server.logged(&["in the middle of a request"]).await;
+}
+
+/// 限额内，密钥不对只说密钥不对，不能归到“密钥是对的”
+#[tokio::test]
+async fn wrong_key_is_not_called_a_right_key() {
+    let server = verbose().await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    stream.write_all(&random::<2000>()).await.unwrap();
+    server
+        .logged(&["refused: wrong key or mode, or not a Snell client"])
+        .await;
+    assert!(!server.log().contains("though the key is right"));
+    drop(stream);
+}
+
+/// 日志管道满了，进程也要退得掉，不能卡在最后一条消息上
+#[tokio::test]
+async fn exits_when_nobody_reads_the_log() {
+    let (writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
+    writer.writable().await.unwrap();
+    while writer.try_write(&[b'x'; 4096]).is_ok() {}
+    let (status, directory) =
+        exits_before_listening(move |_| writer.into_blocking_fd().unwrap().into()).await;
+    assert!(!status.success());
+    drop(reader);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 追加写普通文件时不能丢掉 O_APPEND，从头覆盖原来的内容
+#[tokio::test]
+async fn keeps_an_appended_log_in_place() {
+    let (status, directory) = exits_before_listening(|directory| {
+        let path = directory.join("out");
+        std::fs::write(&path, b"earlier\n").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.into()
+    })
+    .await;
+    assert!(!status.success());
+    let text = std::fs::read_to_string(directory.join("out")).unwrap();
+    assert!(text.starts_with("earlier\n"), "{text}");
+    assert!(text.contains("cannot use replay records"), "{text}");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 让服务在设好日志之后、开始监听之前失败退出，返回结局和配置目录
+async fn exits_before_listening(
+    stderr: impl FnOnce(&std::path::Path) -> std::process::Stdio,
+) -> (std::process::ExitStatus, PathBuf) {
+    let directory = std::env::temp_dir().join(format!("snell-test-{:x?}", random::<8>()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = directory.join("snell.conf");
+    std::fs::write(
+        &config,
+        "[snell-server]\nlisten = 127.0.0.1:1\npsk = 0123456789abcdef\n",
+    )
+    .unwrap();
+    // 状态目录是个普通文件，重放记录用不了
+    let state = directory.join("not-a-directory");
+    std::fs::write(&state, b"x").unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_snell-rs"))
+        .arg("-c")
+        .arg(&config)
+        .env("STATE_DIRECTORY", &state)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr(&directory))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(status) => status.unwrap(),
+        Err(_) => {
+            let _ = child.kill().await;
+            panic!("the server did not exit");
+        }
+    };
+    (status, directory)
 }

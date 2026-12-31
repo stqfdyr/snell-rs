@@ -59,7 +59,7 @@ struct Shared {
     clients: Limited,
     /// 一个 UDP 会话就能有上千个目标，不能挤掉 TCP 的
     datagrams: Limited,
-    /// 重放、密钥不对等，比只连一下就走的要紧，不能被后者挤掉
+    /// 重放等，对方确实有密钥发出的数据，不能被扫描挤掉
     probes: Limited,
     strangers: Limited,
 }
@@ -94,8 +94,8 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         verbose,
         clients: Limited::new("failed requests", CLIENT_LINES),
         datagrams: Limited::new("UDP failures", CLIENT_LINES),
-        probes: Limited::new("wrong keys or replays", STRANGER_LINES),
-        strangers: Limited::new("connections without a key", STRANGER_LINES),
+        probes: Limited::new("refusals of the right key", STRANGER_LINES),
+        strangers: Limited::new("connections without the key", STRANGER_LINES),
     });
     let mut listeners = Vec::new();
     for &address in &config.listen {
@@ -208,19 +208,19 @@ async fn first_request(
     let result = tokio::select! {
         result = authenticate(inbound, shared) => result,
         () = place.evicted() => Err(io::Error::other("evicted: too many unauthenticated connections")),
-        () = &mut deadline => Err(io::Error::new(ErrorKind::TimedOut, "did not authenticate in time")),
+        () = &mut deadline => Err(io::Error::new(ErrorKind::TimedOut, "no complete request in time")),
     };
     let error = match result {
         Ok(record) => return Some(record),
         Err(error) => error,
     };
     let recognised = error.kind() == ErrorKind::PermissionDenied;
-    let limited = if recognised {
-        &shared.probes
+    let (limited, key) = if inbound.decoder.salt().is_some() {
+        (&shared.probes, ", though the key is right")
     } else {
-        &shared.strangers
+        (&shared.strangers, "")
     };
-    shared.note(limited, peer, &format_args!("refused: {error}"));
+    shared.note(limited, peer, &format_args!("refused{key}: {error}"));
     if recognised {
         tokio::select! {
             _ = inbound.discard() => {}
@@ -239,23 +239,23 @@ async fn authenticate(inbound: &mut Inbound<'_>, shared: &Shared) -> io::Result<
         (Ok(None), _) => {
             return Err(io::Error::new(
                 ErrorKind::UnexpectedEof,
-                "closed before authenticating",
+                "closed before the first request was complete",
             ));
         }
         (Ok(Some(Event::Data(range))), Some(salt)) => {
             let record = inbound.bytes(range);
             if Request::parse(record).is_none() {
                 // 把服务端发出的数据原样发回来，也能走到这里，所以要先于记盐检查
-                "malformed request, though the key is right".into()
+                "malformed request".into()
             } else if !lock(&shared.salts).insert(&salt) {
                 "replay of an earlier connection".into()
             } else {
                 return Ok(record.to_vec());
             }
         }
-        (Ok(Some(_)), _) => "malformed request, though the key is right".into(),
+        (Ok(Some(_)), _) => "malformed request".into(),
         (Err(e), Some(_)) if e.kind() == ErrorKind::InvalidData => {
-            format!("damaged data, though the key is right: {e}")
+            format!("damaged data: {e}")
         }
         (Err(e), None) if e.kind() == ErrorKind::InvalidData => {
             format!("wrong key or mode, or not a Snell client: {e}")
@@ -287,7 +287,13 @@ async fn requests(
             Some(Request::Udp) => {
                 let note = |what: &dyn Display| shared.note(&shared.datagrams, peer, what);
                 let result = udp::serve(inbound, outbound, &shared.dialer, note).await;
-                return result.map_err(|e| io::Error::other(format!("udp session: {e}")));
+                return match result {
+                    Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::Other) => {
+                        Err(io::Error::other(format!("udp session: {e}")))
+                    }
+                    // 客户端断开了，没有什么受影响
+                    _ => Ok(()),
+                };
             }
             Some(Request::Connect {
                 reuse,
@@ -331,6 +337,11 @@ async fn requests(
             Ok(Some(Event::Data(range))) => range,
             Err(e) if e.kind() == ErrorKind::InvalidData => {
                 return Err(io::Error::other(format!("between requests: {e}")));
+            }
+            _ if inbound.is_mid_record() => {
+                return Err(io::Error::other(
+                    "client side: closed in the middle of a request",
+                ));
             }
             // 空着的连接断了，没有请求受影响
             _ => return Ok(()),

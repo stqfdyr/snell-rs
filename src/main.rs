@@ -14,7 +14,8 @@ fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            // 不能等：卡在这里，进程就退不掉，也就没有人来重启它
+            snell_rs::log(format_args!("{e}"));
             ExitCode::FAILURE
         }
     }
