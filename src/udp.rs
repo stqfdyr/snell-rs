@@ -4,6 +4,7 @@ use crate::{
     buffer::Buffer,
     dial::{DialError, Dialer},
     inbound::Inbound,
+    journal::Session,
     lock,
     proto::{Datagram, Event, Host, REPLY_TUNNEL, Target, datagram_source},
     relay::Outbound,
@@ -36,6 +37,7 @@ pub async fn serve(
     inbound: &mut Inbound<'_>,
     client: &mut Outbound<'_>,
     dialer: &Arc<Dialer>,
+    session: &Session<'_>,
 ) -> io::Result<()> {
     client.send(&[REPLY_TUNNEL]).await?;
     let (socket, dual) = bind()?;
@@ -51,8 +53,8 @@ pub async fn serve(
         }
     };
     tokio::select! {
-        result = to_targets(inbound, &socket, dual, dialer, active) => result,
-        result = to_client(client, &socket, active) => result,
+        result = to_targets(inbound, &socket, dual, dialer, session, active) => result,
+        result = to_client(client, &socket, session, active) => result,
         () = idle => Ok(()),
     }
 }
@@ -78,13 +80,14 @@ async fn to_targets(
     socket: &UdpSocket,
     dual: bool,
     dialer: &Arc<Dialer>,
+    session: &Session<'_>,
     active: impl Fn(),
 ) -> io::Result<()> {
     // 每个目标只判断或解析一次，同一会话里不换地址；None 表示不许访问
     let mut known: HashMap<Target, Option<SocketAddr>> = HashMap::new();
     let mut resolving = JoinSet::new();
     loop {
-        let (target, payload) = tokio::select! {
+        tokio::select! {
             event = inbound.next() => {
                 let Some(Event::Data(range)) = event? else { return Ok(()) };
                 let Some(Datagram { target, payload }) = Datagram::parse(inbound.bytes(range)) else {
@@ -96,7 +99,7 @@ async fn to_targets(
                     Host::Name(_) => None,
                 });
                 if let Some(address) = address {
-                    send(socket, dual, address, payload).await;
+                    send(socket, dual, &target, address, payload, session).await;
                     remember(&mut known, target, address);
                 } else if resolving.len() < MAX_RESOLVING {
                     let (dialer, payload) = (dialer.clone(), payload.to_vec());
@@ -104,21 +107,24 @@ async fn to_targets(
                         let found = dialer.resolve(&target).await;
                         (target, found, payload)
                     });
+                } else {
+                    session.dropped(&target, &"too many names being looked up");
                 }
-                continue;
             }
             Some(Ok((target, found, payload))) = resolving.join_next() => {
                 let address = match found {
                     Ok(address) => Some(address),
                     Err(DialError::FORBIDDEN) => None,
                     // 解析失败可能只是一时的，不记住，下一个包再试
-                    Err(_) => continue,
+                    Err(e) => {
+                        session.dropped(&target, &e);
+                        continue;
+                    }
                 };
+                send(socket, dual, &target, address, &payload, session).await;
                 remember(&mut known, target, address);
-                (address, payload)
             }
-        };
-        send(socket, dual, target, &payload).await;
+        }
     }
 }
 
@@ -134,18 +140,31 @@ fn remember(
 }
 
 /// 发不出去就算丢包，与网络上丢了一样
-async fn send(socket: &UdpSocket, dual: bool, target: Option<SocketAddr>, payload: &[u8]) {
-    let Some(mut target) = target else { return };
-    if let (IpAddr::V4(ip), true) = (target.ip(), dual) {
-        target.set_ip(ip.to_ipv6_mapped().into());
+async fn send(
+    socket: &UdpSocket,
+    dual: bool,
+    target: &Target,
+    address: Option<SocketAddr>,
+    payload: &[u8],
+    session: &Session<'_>,
+) {
+    let Some(mut address) = address else {
+        return session.dropped(target, &DialError::FORBIDDEN);
+    };
+    if let (IpAddr::V4(ip), true) = (address.ip(), dual) {
+        address.set_ip(ip.to_ipv6_mapped().into());
     }
-    let _ = socket.send_to(payload, target).await;
+    match socket.send_to(payload, address).await {
+        Ok(_) => session.sent(),
+        Err(e) => session.dropped(target, &e),
+    }
 }
 
 /// 任何地址发来的包都转给客户端，打洞和游戏联机要靠这个
 async fn to_client(
     client: &mut Outbound<'_>,
     socket: &UdpSocket,
+    session: &Session<'_>,
     active: impl Fn(),
 ) -> io::Result<()> {
     loop {
@@ -155,13 +174,16 @@ async fn to_client(
         while out.len() < FLUSH {
             let space = packet.spare(MAX_DATAGRAM);
             match socket.try_recv_from(space) {
-                Ok((len, source)) => {
-                    let source = datagram_source(source);
+                Ok((len, from)) => {
+                    let source = datagram_source(from);
                     // 长度字段只有 16 位，IPv6 的包加上来源地址可能超出
                     if source.len() + len <= MAX_DATAGRAM {
                         client
                             .encoder()
                             .datagram(&source, &space[..len], now, &mut out);
+                        session.received();
+                    } else {
+                        session.dropped(&from, &"answer too large for the protocol");
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,

@@ -4,6 +4,7 @@ use crate::{
     buffer::{Buffer, READ_SIZE, take_turns},
     dial::DialError,
     inbound::Inbound,
+    journal::{Request, Side},
     proto::{Encoder, Event, Plan, Profile, REPLY_TUNNEL, SALT_LEN, error_reply},
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -13,7 +14,7 @@ use std::{
     ops::Range,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     task::{Poll, ready},
@@ -102,42 +103,54 @@ impl<'a> Outbound<'a> {
 }
 
 /// 一个请求为什么不再继续
-pub enum Stop {
+enum Stop {
     /// 已按协议了结，只是这条连接不能再用
     Done,
-    Failed(io::Error),
+    Failed(Side, io::Error),
 }
 
+/// 用 `?` 传出来的都是客户端这边的错误，目标那边的逐处写明
 impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
-        Self::Failed(error)
+        Self::Failed(Side::Client, error)
     }
 }
 
-/// 转发一个请求的数据，直到两个方向都结束。成功表示这条连接还能接着用
+/// 转发一个请求的数据，直到两个方向都结束。返回这条连接还能不能接着用
 pub async fn relay(
     inbound: &mut Inbound<'_>,
     outbound: &mut Outbound<'_>,
     mut target: TcpStream,
     early: Vec<u8>,
     reuse: bool,
-) -> Result<(), Stop> {
+    request: &Request<'_>,
+) -> bool {
     let progress = Progress::default();
     let (from_target, to_target) = target.split();
     let result = tokio::select! {
         result = async {
             tokio::try_join!(
                 upload(inbound, to_target, early, &progress),
-                download(from_target, outbound, reuse, &progress),
+                download(from_target, outbound, reuse, &progress, request),
             )
         } => result.map(|_| ()),
-        error = progress.stalled() => Err(error.into()),
+        stop = progress.stalled() => Err(stop),
     };
-    if matches!(result, Err(Stop::Failed(_))) && !progress.uploaded.load(Relaxed) {
-        // 上传没有完整结束：让目标看到连接被重置，不能当成正常结束
-        let _ = target.set_zero_linger();
+    let [up, down] = [&progress.up, &progress.down].map(|count| count.load(Relaxed));
+    match result {
+        Ok(()) => return true,
+        // 没发过数据的多半是浏览器预先建好、没用上的连接，不算异常
+        Err(Stop::Done) if up > 0 && down == 0 => request.unanswered(up),
+        Err(Stop::Done) => {}
+        Err(Stop::Failed(side, error)) => {
+            request.failed(side, &error, up, down);
+            if !progress.uploaded.load(Relaxed) {
+                // 上传没有完整结束：让目标看到连接被重置，不能当成正常结束
+                let _ = target.set_zero_linger();
+            }
+        }
     }
-    result
+    false
 }
 
 /// 两个方向共用的状态
@@ -151,6 +164,11 @@ struct Progress {
     /// 写目标时得知连接已被重置。内核只报告一次，之后读到的是 0，
     /// 看起来像正常结束，所以要记下来
     target_reset: AtomicBool,
+    /// 发给目标、发给客户端的字节数
+    up: AtomicU64,
+    down: AtomicU64,
+    /// 第一次把数据发给目标的时刻
+    asked: OnceLock<tokio::time::Instant>,
 }
 
 impl Progress {
@@ -164,16 +182,21 @@ impl Progress {
     }
 
     /// 记下写目标的结果，返回是否成功
-    fn wrote(&self, result: &io::Result<()>) -> bool {
-        if let Err(e) = result
-            && e.kind() == ErrorKind::ConnectionReset
-        {
-            self.target_reset.store(true, Relaxed);
+    fn wrote(&self, len: usize, result: &io::Result<()>) -> bool {
+        match result {
+            Ok(()) if len > 0 => {
+                add(&self.up, len);
+                self.asked.get_or_init(tokio::time::Instant::now);
+            }
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                self.target_reset.store(true, Relaxed);
+            }
+            _ => {}
         }
         result.is_ok()
     }
 
-    async fn stalled(&self) -> io::Error {
+    async fn stalled(&self) -> Stop {
         let (mut before, mut quiet) = (0, 0);
         while quiet < QUIET_CHECKS {
             sleep(QUIET_CHECK).await;
@@ -182,8 +205,20 @@ impl Progress {
             quiet = if is_quiet { quiet + 1 } else { 0 };
             before = moves;
         }
-        io::Error::new(ErrorKind::TimedOut, "half-closed connection went idle")
+        // 没有动静的是还没结束的那一边
+        let side = if self.uploaded.load(Relaxed) {
+            Side::Target
+        } else {
+            Side::Client
+        };
+        let error = io::Error::new(ErrorKind::TimedOut, "silent since the other side finished");
+        Stop::Failed(side, error)
     }
+}
+
+/// 只有一个线程在写，不必用更贵的原子加法
+fn add(count: &AtomicU64, len: usize) {
+    count.store(count.load(Relaxed) + len as u64, Relaxed);
 }
 
 async fn upload(
@@ -193,7 +228,7 @@ async fn upload(
     progress: &Progress,
 ) -> Result<(), Stop> {
     // 目标不再收数据时，它发来的内容可能还没转完，所以不算出错，只是把后面的丢掉
-    let mut open = progress.wrote(&target.write_all(&early).await);
+    let mut open = progress.wrote(early.len(), &target.write_all(&early).await);
     drop(early);
     loop {
         let mut batch = Batch::default();
@@ -211,7 +246,8 @@ async fn upload(
                 None => break Some(false),
             }
         };
-        open = open && progress.wrote(&batch.send(&mut target, inbound).await);
+        let len = batch.len();
+        open = open && progress.wrote(len, &batch.send(&mut target, inbound).await);
         let ended = match last {
             Some(true) => true,
             // 没有结束记录就断开：对命令 1 这是正常情形，所以仍当作结束，
@@ -252,6 +288,11 @@ impl Batch {
         self.count == BATCH
     }
 
+    fn len(&self) -> usize {
+        let ranges = &self.ranges[..self.count];
+        ranges.iter().map(ExactSizeIterator::len).sum()
+    }
+
     /// 合并成尽量少的系统调用发出
     async fn send(&mut self, target: &mut WriteHalf<'_>, inbound: &Inbound<'_>) -> io::Result<()> {
         let mut rest = &mut self.ranges[..self.count];
@@ -286,6 +327,7 @@ async fn download(
     client: &mut Outbound<'_>,
     reuse: bool,
     progress: &Progress,
+    request: &Request<'_>,
 ) -> Result<(), Stop> {
     // 应答字节与第一段数据合在一条记录里
     let mut head: &[u8] = &[REPLY_TUNNEL];
@@ -313,14 +355,15 @@ async fn download(
             Err(e) if started => {
                 // 命令 5 不发结束记录就断开已足以说明；命令 1 平时也没有结束记录
                 if !reuse {
-                    client.cut_off().await?;
+                    let _ = client.cut_off().await;
                 }
-                return Err(e.into());
+                return Err(Stop::Failed(Side::Target, e));
             }
             Err(e) => {
-                let DialError { code, message } = e.into();
-                client.send(&error_reply(code, message)).await?;
-                return Err(Stop::Done);
+                let reason = DialError::from(io::Error::from(e.kind()));
+                let reply = error_reply(reason.code, reason.message);
+                let _ = client.send(&reply).await;
+                return Err(Stop::Failed(Side::Target, e));
             }
         };
         if len == 0 {
@@ -341,7 +384,11 @@ async fn download(
             return Err(Stop::Done);
         }
         progress.moved();
+        if !started {
+            request.answered(progress.asked.get().copied());
+        }
         client.write(&out).await?;
+        add(&progress.down, len);
         head = &[];
         busy = len >= READ_SIZE / 2;
     }

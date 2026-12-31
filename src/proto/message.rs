@@ -1,6 +1,9 @@
 //! 记录里装的内容：请求、应答和 UDP 包。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 
 /// 应答的第一个字节：已连上目标，后面是数据
 pub const REPLY_TUNNEL: u8 = 0;
@@ -32,6 +35,16 @@ impl Host {
 pub struct Target {
     pub host: Host,
     pub port: u16,
+}
+
+/// 写日志用。域名是客户端给的，换行之类要转义，免得冒充别的行
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.host {
+            Host::Ip(ip) => SocketAddr::new(*ip, self.port).fmt(f),
+            Host::Name(name) => write!(f, "{}:{}", name.escape_debug(), self.port),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

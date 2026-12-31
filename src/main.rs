@@ -4,7 +4,7 @@ use std::{path::Path, process::ExitCode};
 const USAGE: &str = "Usage: snell-rs -c <snell.conf> [-v]
 
   -c <file>   configuration file, same format as the official snell-server
-  -v          log the error that ended each connection
+  -v          log requests that failed or were slow, with their targets
   --version   print the version
 
 STATE_DIRECTORY names the directory for replay records; StateDirectory= in a

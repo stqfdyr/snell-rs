@@ -7,12 +7,13 @@ use crate::{
 use hickory_resolver::{
     TokioResolver,
     config::{LookupIpStrategy, NameServerConfig, ResolverConfig},
-    net::runtime::TokioRuntimeProvider,
+    net::{NetError, runtime::TokioRuntimeProvider},
     proto::rr::Name,
 };
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use std::{
     collections::VecDeque,
+    fmt,
     io::{self, ErrorKind, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::AsFd,
@@ -39,16 +40,26 @@ const MAX_ADDRESSES: usize = 16;
 pub struct DialError {
     pub code: u8,
     pub message: &'static str,
+    /// 只写进日志的说明，比发给客户端的文字具体
+    detail: Option<String>,
+}
+
+impl fmt::Display for DialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.detail.as_deref().unwrap_or(self.message))
+    }
 }
 
 impl DialError {
     const DNS: Self = Self {
         code: 0x64,
         message: "DNS Failed",
+        detail: None,
     };
     pub const FORBIDDEN: Self = Self {
         code: 0xff,
         message: "destination not allowed",
+        detail: None,
     };
 }
 
@@ -63,7 +74,13 @@ impl From<io::Error> for DialError {
             ErrorKind::HostUnreachable => (0x08, "host is unreachable"),
             _ => (0xff, "Unknown error"),
         };
-        Self { code, message }
+        // 比如描述符用完，发给客户端的只是“未知错误”
+        let detail = (code == 0xff).then(|| error.to_string());
+        Self {
+            code,
+            message,
+            detail,
+        }
     }
 }
 
@@ -102,7 +119,12 @@ impl Dialer {
         self.routes.as_ref().is_none_or(outside)
     }
 
-    pub async fn connect(&self, target: &Target) -> Result<TcpStream, DialError> {
+    /// `looked_up` 记下查到第一个地址用了多久，失败时也有
+    pub async fn connect(
+        &self,
+        target: &Target,
+        looked_up: &mut Option<Duration>,
+    ) -> Result<TcpStream, DialError> {
         match &target.host {
             Host::Ip(ip) if !self.allows(*ip) => Err(DialError::FORBIDDEN),
             Host::Ip(ip) => {
@@ -110,13 +132,19 @@ impl Dialer {
                 let result = timeout(CONNECT_TIMEOUT, attempt).await;
                 Ok(result.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))?)
             }
-            Host::Name(name) => self.race(self.look_up(name)?, target.port).await,
+            Host::Name(name) => self.race(self.look_up(name)?, target.port, looked_up).await,
         }
     }
 
     /// 依次开始尝试各个地址，用最先连上的
-    async fn race(&self, mut found: Lookup<'_>, port: u16) -> Result<TcpStream, DialError> {
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
+    async fn race(
+        &self,
+        mut found: Lookup<'_>,
+        port: u16,
+        looked_up: &mut Option<Duration>,
+    ) -> Result<TcpStream, DialError> {
+        let start = Instant::now();
+        let deadline = start + CONNECT_TIMEOUT;
         let mut next_attempt = Instant::now();
         let mut running = JoinSet::new();
         let mut more = true;
@@ -137,13 +165,16 @@ impl Dialer {
                         next_attempt = Instant::now();
                     }
                 },
-                ip = next, if more => match ip {
-                    Some(ip) => {
-                        running.spawn(connect(SocketAddr::new(ip, port)));
-                        next_attempt = Instant::now() + NEXT_ATTEMPT;
+                ip = next, if more => {
+                    looked_up.get_or_insert_with(|| start.elapsed());
+                    match ip {
+                        Some(ip) => {
+                            running.spawn(connect(SocketAddr::new(ip, port)));
+                            next_attempt = Instant::now() + NEXT_ATTEMPT;
+                        }
+                        None => more = false,
                     }
-                    None => more = false,
-                },
+                }
                 () = sleep_until(deadline) => {
                     if !running.is_empty() {
                         failure.get_or_insert(ErrorKind::TimedOut.into());
@@ -185,7 +216,7 @@ impl Dialer {
             running.spawn(async move {
                 let answer = resolver.lookup_ip(name).await;
                 let all = answer.map(|all| all.iter().take(MAX_ADDRESSES).collect());
-                (family, all.unwrap_or_default())
+                (family, all)
             });
         }
         Ok(Lookup {
@@ -195,6 +226,7 @@ impl Dialer {
             turn: 0,
             patience: None,
             exists: false,
+            trouble: None,
         })
     }
 }
@@ -219,7 +251,7 @@ fn resolver(dns: &[IpAddr], family: LookupIpStrategy) -> Result<Arc<TokioResolve
 /// 一个域名的解析。两族地址分开查，这样一族没有回应时不耽误另一族
 struct Lookup<'a> {
     dialer: &'a Dialer,
-    running: JoinSet<(usize, Vec<IpAddr>)>,
+    running: JoinSet<(usize, Result<Vec<IpAddr>, NetError>)>,
     /// 允许访问、还没取走的地址，下标 0 是首选的一族
     ready: [VecDeque<IpAddr>; 2],
     /// 下一个该取哪一族。两族交替，一族不通时第二次尝试就换到另一族
@@ -228,6 +260,8 @@ struct Lookup<'a> {
     patience: Option<Instant>,
     /// 域名有地址，不管允不允许访问
     exists: bool,
+    /// 查询为什么没有结果。两族都没有时，留更能说明问题的那个
+    trouble: Option<NetError>,
 }
 
 impl Lookup<'_> {
@@ -260,9 +294,16 @@ impl Lookup<'_> {
         }
     }
 
-    fn add(&mut self, family: usize, all: Vec<IpAddr>) {
+    fn add(&mut self, family: usize, answer: Result<Vec<IpAddr>, NetError>) {
         self.patience
             .get_or_insert_with(|| Instant::now() + RESOLUTION_DELAY);
+        let all = answer.unwrap_or_else(|e| {
+            // “没有这种地址”很平常，不如另一族的真正故障要紧
+            if self.trouble.is_none() || !e.is_no_records_found() {
+                self.trouble = Some(e);
+            }
+            Vec::new()
+        });
         self.exists |= !all.is_empty();
         let all = all.into_iter().map(|ip| ip.to_canonical());
         self.ready[family].extend(all.filter(|ip| self.dialer.allows(*ip)));
@@ -271,9 +312,17 @@ impl Lookup<'_> {
     /// 一个能试的地址都没有时，是什么原因
     fn failure(&self) -> DialError {
         if self.exists {
-            DialError::FORBIDDEN
-        } else {
-            DialError::DNS
+            return DialError::FORBIDDEN;
+        }
+        let detail = match &self.trouble {
+            Some(e) if e.is_nx_domain() => "no such name".into(),
+            Some(e) if e.is_no_records_found() => "the name has no address".into(),
+            Some(e) => format!("DNS failed: {e}"),
+            None => "no answer from DNS".into(),
+        };
+        DialError {
+            detail: Some(detail),
+            ..DialError::DNS
         }
     }
 }
@@ -473,7 +522,7 @@ mod tests {
             let all = all.iter().map(|text| ip(text)).collect();
             found.running.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(millis)).await;
-                (family, all)
+                (family, Ok(all))
             });
         }
         let start = Instant::now();

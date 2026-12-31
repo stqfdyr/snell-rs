@@ -15,8 +15,8 @@ Code exists to keep one of these promises or because the user asked for it.
 4. Nothing a user can feel is worse than on the official server: latency,
    speed, connection reuse, TCP Fast Open, CPU and memory.
 
-Not planned: routing rules, hot reload, a control interface, statistics,
-multiple users, older protocol versions, other v6 modes.
+Not planned: routing rules, hot reload, a control interface, traffic
+statistics, multiple users, older protocol versions, other v6 modes.
 
 ## Layout
 
@@ -30,6 +30,7 @@ multiple users, older protocol versions, other v6 modes.
 | `relay` | Moves data between the client and the target |
 | `dial` | Resolves names, refuses private addresses, connects |
 | `udp` | UDP sessions |
+| `journal` | Decides what is worth a log line |
 | `server` | Listens, authenticates, dispatches requests |
 
 `unsafe` is denied, except for the one call that turns on TCP Fast Open, which
@@ -94,6 +95,16 @@ Numbers are from the lab machine, one core, without VAES.
   way, connecting a UDP socket and seeing whether it gets the target's own
   address, misses second IPv4 addresses and IPv6 prefixes routed here. The
   netlink crates add 5 to 14 crates for this single question.
+- **The log answers whose fault it was.** With `-v`, each request that failed or
+  was slow gets one line with the target, the side that broke, the time and the
+  bytes. Successful requests are only counted, because a line for each would
+  record everything the user visits and push the useful lines out.
+- **"Slow" is one second to connect, three to answer.** The kernel resends a lost
+  SYN after one second, so reaching it means that something was lost or did not
+  answer in time.
+- **Logging cannot hurt the service.** People without the key get at most 5 lines
+  a minute, clients 60. When nobody reads the log and the pipe is full, lines are
+  dropped, because waiting would stop the only thread.
 - **Buffers are borrowed only while data moves.** An idle connection costs about
   5 KB, against 12 KB for the official server.
 

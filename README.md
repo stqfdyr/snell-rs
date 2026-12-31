@@ -43,6 +43,30 @@ psk = <12 to 255 bytes, for example from: openssl rand -hex 16>
 
 Fast Open also needs `sysctl net.ipv4.tcp_fastopen=3`.
 
+## Log
+
+Everything goes to standard error: `journalctl -u snell-rs` with the systemd
+unit. By default only the state of the server itself is logged, never clients or
+targets. With `-v` every request that failed or was slow gets one line, **which
+names the site**; requests that went well are never logged.
+
+| Line | Look at |
+|---|---|
+| `site:443 not connected: … after 10.0s (dns 3.1ms)` | The site, or DNS if the reason says so |
+| `site:443 slow to connect: 1.2s (dns 1.1s), using 192.0.2.1` | DNS if it took most of the time, otherwise the route to that address |
+| `site:443 slow to answer: 4.2s after the first data` | The site |
+| `site:443 broken: target side: …` | The site closed or lost the connection |
+| `site:443 broken: client side: …` | The client, or the line between it and the server |
+| `site:443 broken: target closed without answering …` | The site, or a client that gave up waiting |
+| `lost the client: …` | The client's network changed or went away while the connection was idle |
+| `udp site:443 dropped: …`, `udp session ended …` | UDP that could not be sent, or got no answer |
+| `no valid key: …` | Scanners, or a client with the wrong key |
+| `the server or the machine was stuck for 0.4s` | The server: everything waited that long |
+| `last hour: 812 requests (3 slow, …) …` | Whether failures are rare, and whether memory grows |
+
+Lines about one connection start with the same `[address:port]`. A line speed
+that is merely low is not logged; `ss -ti` shows it while it lasts.
+
 ## Build and test
 
 ```sh

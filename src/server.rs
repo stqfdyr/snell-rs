@@ -5,9 +5,10 @@ use crate::{
     dial::{Dialer, tune},
     handshake::{Salts, Waiting},
     inbound::Inbound,
-    lock, log,
+    journal::{Connection, Journal, log},
+    lock,
     proto::{Decoder, Event, Profile, REPLY_PONG, Request, error_reply},
-    relay::{Outbound, Stop, relay},
+    relay::{Outbound, relay},
     udp,
 };
 use rustix::process::{Resource, getrlimit, setrlimit};
@@ -23,7 +24,7 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 /// 首包随 SYN 到达、握手还没完成的连接最多这么多，超出的照常握手。官方是 5，
@@ -46,11 +47,12 @@ struct Shared {
     dialer: Arc<Dialer>,
     salts: Mutex<Salts>,
     waiting: Waiting,
-    verbose: bool,
+    journal: Journal,
 }
 
 /// 运行服务。只有启动失败或监听意外停止才返回
 pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<(), String> {
+    log(format_args!("snell-rs {}", env!("CARGO_PKG_VERSION")));
     let salts = match state {
         Some(directory) => Salts::stored_in(directory)
             .map_err(|e| format!("cannot use replay records in {}: {e}", directory.display()))?,
@@ -66,7 +68,7 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
         dialer: Arc::new(Dialer::new(&config)?),
         salts: Mutex::new(salts),
         waiting: Waiting::new((raise_file_limit() / 4).min(MAX_WAITING) as usize),
-        verbose,
+        journal: Journal::new(verbose),
     });
     let mut listeners = Vec::new();
     for &address in &config.listen {
@@ -84,8 +86,11 @@ pub async fn run(config: Config, state: Option<&Path>, verbose: bool) -> Result<
     for listener in listeners {
         accepting.spawn(accept(listener, shared.clone()));
     }
-    // 不会自己结束，只可能是程序出错。退出后由 systemd 重启，好过活着却不收连接
-    accepting.join_next().await;
+    // 收连接的不会自己结束，只可能是程序出错。退出后由 systemd 重启，好过活着却不收连接
+    tokio::select! {
+        _ = accepting.join_next() => {}
+        () = shared.journal.keep() => {}
+    }
     Err("stopped accepting connections".into())
 }
 
@@ -132,38 +137,43 @@ fn enable_fast_open(socket: &Socket) {
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    let mut last_complaint: Option<Instant> = None;
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let shared = shared.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = serve(stream, &shared).await
-                        && shared.verbose
-                    {
-                        log(format_args!("[{peer}] {e}"));
-                    }
+                    let connection = shared.journal.connection(peer);
+                    serve(stream, &shared, &connection).await;
                 });
             }
             Err(e) => {
-                // 多半是描述符用完了；等一等，别空转
-                log(format_args!("cannot accept a connection: {e}"));
+                // 多半是描述符用完了；等一等，别空转。会连着失败，一分钟说一次就够
+                if last_complaint.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
+                    last_complaint = Some(Instant::now());
+                    log(format_args!("cannot accept a connection: {e}"));
+                }
                 sleep(Duration::from_millis(100)).await;
             }
         }
     }
 }
 
-async fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
+async fn serve(mut stream: TcpStream, shared: &Shared, connection: &Connection<'_>) {
     let (reader, writer) = stream.split();
     let mut inbound = Inbound::new(reader, Decoder::new(shared.profile.clone()));
     let mut outbound = Outbound::new(writer, shared.profile.clone());
-    let first = first_request(&mut inbound, shared).await?;
-    let result = requests(first, &mut inbound, &mut outbound, shared).await;
+    let first = match first_request(&mut inbound, shared).await {
+        Ok(first) => first,
+        Err(e) => return connection.rejected(&e),
+    };
+    if let Err(e) = requests(first, &mut inbound, &mut outbound, shared, connection).await {
+        connection.lost(&e);
+    }
 
     // 直接关闭时如果还有没读的数据，内核会发 RST，客户端可能因此丢掉最后收到的内容
     outbound.close().await;
     let _ = timeout(CLOSE_WAIT, inbound.discard()).await;
-    result
 }
 
 /// 等第一个请求。凡是不能证明自己有密钥的，表现都一样：不回应，到时限断开
@@ -214,17 +224,22 @@ fn handshake_limit() -> Duration {
     Duration::from_millis(min + u64::from_le_bytes(raw) % (max - min))
 }
 
+/// 返回的错误都出在客户端这边；与目标有关的当场写进日志
 async fn requests(
     mut record: Vec<u8>,
     inbound: &mut Inbound<'_>,
     outbound: &mut Outbound<'_>,
     shared: &Shared,
+    connection: &Connection<'_>,
 ) -> io::Result<()> {
     loop {
         match Request::parse(&record) {
             None => return Err(io::Error::new(ErrorKind::InvalidData, "malformed request")),
             Some(Request::Ping) => return outbound.send(&[REPLY_PONG]).await,
-            Some(Request::Udp) => return udp::serve(inbound, outbound, &shared.dialer).await,
+            Some(Request::Udp) => {
+                let session = connection.udp();
+                return udp::serve(inbound, outbound, &shared.dialer, &session).await;
+            }
             Some(Request::Connect {
                 reuse,
                 target,
@@ -233,20 +248,18 @@ async fn requests(
                 let early = data.to_vec();
                 record = Vec::new();
                 inbound.park();
-                let stream = match shared.dialer.connect(&target).await {
+                let request = connection.request(&target);
+                let mut looked_up = None;
+                let stream = match shared.dialer.connect(&target, &mut looked_up).await {
                     Ok(stream) => stream,
                     Err(e) => {
-                        outbound.send(&error_reply(e.code, e.message)).await?;
-                        return Err(io::Error::other(format!(
-                            "cannot connect to {:?}:{}: {}",
-                            target.host, target.port, e.message
-                        )));
+                        request.unreachable(looked_up, &e);
+                        return outbound.send(&error_reply(e.code, e.message)).await;
                     }
                 };
-                match relay(inbound, outbound, stream, early, reuse).await {
-                    Ok(()) => {}
-                    Err(Stop::Done) => return Ok(()),
-                    Err(Stop::Failed(e)) => return Err(e),
+                request.connected(looked_up, &stream);
+                if !relay(inbound, outbound, stream, early, reuse, &request).await {
+                    return Ok(());
                 }
             }
         }
